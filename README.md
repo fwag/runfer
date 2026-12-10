@@ -32,3 +32,11 @@ conv_step mantiene fino a tre proiezioni precedenti in ordine temporale.
 [16, 128], key [16, 128] e value [32, 128]. Q e K sono normalizzate per
 testa con x / sqrt(sum(x²) + 1e-6). Q è poi scalata per 1/sqrt(128).
 Ogni testa Q/K h servirà le teste V 2h e 2h+1 nella ricorrenza.
+
+## Oracolo transformers
+`tools/reference.py` esegue i moduli ufficiali `qwen4_moe` di transformers sul layer 0
+per la sequenza [7, 7] e salva le attivazioni in `data/golden_layer0.safetensors`.
+`verify.py` confronta l'uscita Rust anche con questo file. L'ambiente Python si crea
+seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, escluso da git).
+`tools/extract.py` copia tensori interi dalla stessa revisione con richieste HTTP Range:
+`data/gates.safetensors` contiene `in_proj_a`, `in_proj_b`, `A_log`, `dt_bias` del layer 0.

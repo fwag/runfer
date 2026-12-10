@@ -83,3 +83,31 @@ for i, step in enumerate(heads):
             ref = ref / np.sqrt(128)
         np.testing.assert_allclose(step[name], ref, rtol=2e-5, atol=2e-5)
 print("Teste Q/K/V verificate per entrambe le posizioni")
+
+# --- Confronto con l'oracolo di transformers (tools/reference.py) -----------
+# Fin qui Rust e NumPy sono due trascrizioni della stessa interpretazione.
+# Qui il confronto è con i valori prodotti dal codice ufficiale.
+raw = (root / "data/golden_layer0.safetensors").read_bytes()
+length, = struct.unpack_from("<Q", raw)
+header = json.loads(raw[8:8 + length])
+
+def golden(name):
+    meta = header[name]
+    assert meta["dtype"] == "F32"
+    start, end = meta["data_offsets"]
+    return np.frombuffer(raw, "<f4", (end - start) // 4, 8 + length + start).reshape(meta["shape"])
+
+def report(label, actual, ref, tol=2e-5):
+    actual = np.asarray(actual, dtype=np.float32)
+    assert actual.shape == ref.shape, (label, actual.shape, ref.shape)
+    np.testing.assert_allclose(actual, ref, rtol=tol, atol=tol, err_msg=label)
+    print(f"oracolo {label:18s} max_abs {np.max(np.abs(actual - ref)):.2e}")
+
+report("mixed", actual, golden("mixed")[0], tol=1e-4)
+for i, step in enumerate(steps):
+    for name in ("query", "key", "value"):
+        report(f"pos{i} {name}", step[name], golden(name)[i])
+for i, step in enumerate(heads):
+    report(f"pos{i} query_heads", step["query"], golden("query_heads")[i])
+    report(f"pos{i} key_heads", step["key"], golden("key_heads")[i])
+print("Rust coincide con l'oracolo transformers su entrambe le posizioni")
