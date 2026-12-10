@@ -152,20 +152,23 @@ fn conv_step(raw: &[f32], weights: &[f32], history: &mut VecDeque<Vec<f32>>) -> 
 
 fn normalized_heads(values: &[f32], scale: f32) -> Vec<Vec<f32>> {
     assert_eq!(values.len() % HEAD_DIM, 0);
-    values.chunks_exact(HEAD_DIM).map(|head| {
-        let sum_sq = head.iter().map(|x| x * x).sum::<f32>();
-        let factor = scale / (sum_sq + QK_L2_EPS).sqrt();
-        head.iter().map(|x| x * factor).collect()
-    }).collect()
+    values
+        .chunks_exact(HEAD_DIM)
+        .map(|head| {
+            let sum_sq = head.iter().map(|x| x * x).sum::<f32>();
+            let factor = scale / (sum_sq + QK_L2_EPS).sqrt();
+            head.iter().map(|x| x * factor).collect()
+        })
+        .collect()
 }
 
 #[test]
 fn convolution_keeps_three_previous_raw_values_in_order() {
     let mut history = VecDeque::new();
     let weights = [0.1, 0.2, 0.3, 0.4];
-    for (value, expected) in [(1.0,0.4),(2.0,1.1),(3.0,2.0),(4.0,3.0),(5.0,4.0)] {
-        let result=conv_step(&[value], &weights, &mut history);
-        assert!((result[0]-expected*sigmoid(expected)).abs()<1e-6);
+    for (value, expected) in [(1.0, 0.4), (2.0, 1.1), (3.0, 2.0), (4.0, 3.0), (5.0, 4.0)] {
+        let result = conv_step(&[value], &weights, &mut history);
+        assert!((result[0] - expected * sigmoid(expected)).abs() < 1e-6);
     }
     assert_eq!(history.len(), 3);
 }
