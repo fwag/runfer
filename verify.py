@@ -111,3 +111,47 @@ for i, step in enumerate(heads):
     report(f"pos{i} query_heads", step["query"], golden("query_heads")[i])
     report(f"pos{i} key_heads", step["key"], golden("key_heads")[i])
 print("Rust coincide con l'oracolo transformers su entrambe le posizioni")
+
+# --- Passo 1: decay e beta della Gated DeltaNet ------------------------------
+def read_safetensors(path):
+    """Tutti i tensori di un file come array FP32 (BF16 convertito senza perdita)."""
+    data = path.read_bytes()
+    size, = struct.unpack_from("<Q", data)
+    tensors = {}
+    for name, meta in json.loads(data[8:8 + size]).items():
+        if name == "__metadata__":
+            continue
+        start, end = (8 + size + o for o in meta["data_offsets"])
+        if meta["dtype"] == "BF16":
+            bits = np.frombuffer(data[start:end], "<u2").astype("<u4") << 16
+            array = bits.view("<f4")
+        else:
+            assert meta["dtype"] == "F32"
+            array = np.frombuffer(data[start:end], "<f4")
+        tensors[name] = array.reshape(meta["shape"])
+    return tensors
+
+w = read_safetensors(root / "data/gates.safetensors")
+linear = "model.language_model.layers.0.linear_attn."
+a = w[linear + "in_proj_a.weight"] @ expected          # expected = mixed calcolato in NumPy
+b = w[linear + "in_proj_b.weight"] @ expected
+# softplus stabile: log(1 + e^x) = max(x, 0) + log1p(e^-|x|)
+softplus = np.maximum(a + w[linear + "dt_bias"], 0) + np.log1p(np.exp(-np.abs(a + w[linear + "dt_bias"])))
+numpy_gates = {
+    "log_decay": -np.exp(w[linear + "A_log"]) * softplus,
+    "beta": 1 / (1 + np.exp(-b)),
+}
+numpy_gates["decay"] = np.exp(numpy_gates["log_decay"])
+
+rust_gates = json.loads(subprocess.check_output(
+    ["cargo", "run", "--release", "--quiet", "--", "--gates"], cwd=root
+))
+for name in ("log_decay", "decay", "beta"):
+    rust = np.asarray(rust_gates[name], dtype=np.float32)
+    assert rust.shape == (32,)
+    np.testing.assert_allclose(rust, numpy_gates[name], rtol=2e-5, atol=2e-5, err_msg=name)
+    print(f"numpy   {name:18s} max_abs {np.max(np.abs(rust - numpy_gates[name])):.2e}")
+    # La sequenza dell'oracolo è [7, 7]: i coefficienti non passano dalla
+    # convoluzione, quindi sono uguali nelle due posizioni. Confronto con la prima.
+    report(name, rust, golden(name)[0])
+print("Testa 0:", {k: float(rust_gates[k][0]) for k in ("log_decay", "decay", "beta")})

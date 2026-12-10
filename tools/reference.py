@@ -71,10 +71,12 @@ def main():
         return original(query, key, value, g=g, beta=beta, **kwargs)
 
     ref.torch_chunk_gated_delta_rule = spy
-    with torch.no_grad():
-        mixed, _, _ = gate(hyper)
-        attn(mixed, cache=None)
-    ref.torch_chunk_gated_delta_rule = original
+    try:
+        with torch.no_grad():
+            mixed, _, _ = gate(hyper)
+            attn(mixed, cache=None)
+    finally:
+        ref.torch_chunk_gated_delta_rule = original  # ripristina anche in caso di errore
     assert captured, "il kernel intercettato non è stato chiamato"
 
     # Le teste normalizzate si calcolano dentro il kernel: usiamo la stessa

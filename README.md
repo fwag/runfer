@@ -40,3 +40,12 @@ per la sequenza [7, 7] e salva le attivazioni in `data/golden_layer0.safetensors
 seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, escluso da git).
 `tools/extract.py` copia tensori interi dalla stessa revisione con richieste HTTP Range:
 `data/gates.safetensors` contiene `in_proj_a`, `in_proj_b`, `A_log`, `dt_bias` del layer 0.
+
+## Coefficienti della Gated DeltaNet
+`cargo run --release -- --gates` restituisce `log_decay`, `decay` e `beta`, 32 valori
+ciascuno, uno per testa V. Da non confondere con il gate di `first_gate`, che mescola i
+quattro stream. Formule del riferimento: `beta = sigmoid(in_proj_b · mixed)` e
+`log_decay = -exp(A_log) · softplus(in_proj_a · mixed + dt_bias)`, `decay = exp(log_decay)`.
+Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --gates ./qwen4 42`
+(in_proj_a/b nello shard 32, A_log e dt_bias nel 33).
+`cargo run --release -- --gates | jq '.decay[0]'` mostra il decadimento della testa 0.

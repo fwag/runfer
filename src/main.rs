@@ -162,6 +162,77 @@ fn normalized_heads(values: &[f32], scale: f32) -> Vec<Vec<f32>> {
         .collect()
 }
 
+// Coefficienti della Gated DeltaNet: uno per testa V e per token. Da non
+// confondere con first_gate, che mescola i quattro stream residui.
+const LINEAR_ATTN: &str = "model.language_model.layers.0.linear_attn.";
+const V_HEADS: usize = 32;
+
+struct DeltaGates {
+    /// g del riferimento: logaritmo del decadimento, sempre <= 0.
+    log_decay: Vec<f32>,
+    /// exp(log_decay) in (0, 1]: il fattore che moltiplica la memoria.
+    decay: Vec<f32>,
+    /// Intensità della scrittura nella memoria, in (0, 1).
+    beta: Vec<f32>,
+}
+
+/// log(1 + e^x) senza overflow: per x grande e^x diventerebbe infinito.
+fn softplus(x: f32) -> f32 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+/// Riferimento: beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias),
+/// con a = in_proj_a · mixed e b = in_proj_b · mixed (nessuna convoluzione).
+fn delta_gates(
+    mixed: &[f32],
+    proj_a: &[f32],
+    proj_b: &[f32],
+    a_log: &[f32],
+    dt_bias: &[f32],
+) -> DeltaGates {
+    let a = project(proj_a, mixed);
+    let b = project(proj_b, mixed);
+    let log_decay: Vec<f32> = a
+        .iter()
+        .zip(a_log)
+        .zip(dt_bias)
+        .map(|((a, a_log), bias)| -a_log.exp() * softplus(a + bias))
+        .collect();
+    DeltaGates {
+        decay: log_decay.iter().map(|g| g.exp()).collect(),
+        beta: b.iter().map(|b| sigmoid(*b)).collect(),
+        log_decay,
+    }
+}
+
+#[test]
+fn softplus_matches_definition_and_stays_finite() {
+    for x in [-30.0_f32, -2.0, 0.0, 0.5, 3.0] {
+        assert!((softplus(x) - (1.0 + x.exp()).ln()).abs() < 1e-6);
+    }
+    assert_eq!(softplus(1000.0), 1000.0); // la formula diretta darebbe inf
+}
+
+#[test]
+fn delta_gates_on_a_hand_checked_example() {
+    // Due teste, ingresso di 2 componenti. Testa 0: a = 1, b = 0. Testa 1: a = -1, b = 2.
+    let gates = delta_gates(
+        &[1.0, 2.0],
+        &[1.0, 0.0, 1.0, -1.0],
+        &[0.0, 0.0, 0.0, 1.0],
+        &[0.0, 2.0_f32.ln()],
+        &[0.0, 1.0],
+    );
+    // Testa 0: -e^0 * softplus(1 + 0) = -ln(1 + e). Testa 1: -2 * softplus(-1 + 1) = -2 ln 2.
+    let expected = [-(1.0 + 1.0_f32.exp()).ln(), -2.0 * 2.0_f32.ln()];
+    for h in 0..2 {
+        assert!((gates.log_decay[h] - expected[h]).abs() < 1e-6);
+        assert!((gates.decay[h] - expected[h].exp()).abs() < 1e-6);
+    }
+    assert!((gates.beta[0] - 0.5).abs() < 1e-6);
+    assert!((gates.beta[1] - sigmoid(2.0)).abs() < 1e-6);
+}
+
 #[test]
 fn convolution_keeps_three_previous_raw_values_in_order() {
     let mut history = VecDeque::new();
@@ -175,11 +246,23 @@ fn convolution_keeps_three_previous_raw_values_in_order() {
 
 fn main() -> Result<()> {
     // Default: compact extract of ID 7. Alternatively pass a checkpoint directory and token ID.
-    let mut cli = std::env::args().skip(1).peekable();
-    let repeat = cli.next_if(|arg| arg == "--two-tokens").is_some();
-    let heads = cli.next_if(|arg| arg == "--heads").is_some();
-    let show_qkv = heads || repeat || cli.next_if(|arg| arg == "--qkv").is_some();
-    let args: Vec<_> = cli.collect();
+    const USAGE: &str = "usage: qwen-first-gate [--qkv | --two-tokens [--heads] | --heads | --gates] [checkpoint_dir token_id]";
+    // I flag possono comparire in qualunque ordine; il resto sono argomenti posizionali.
+    let (flags, args): (Vec<String>, Vec<String>) = std::env::args()
+        .skip(1)
+        .partition(|arg| arg.starts_with("--"));
+    let has = |name: &str| flags.iter().any(|f| f == name);
+    if let Some(unknown) = flags
+        .iter()
+        .find(|f| !["--two-tokens", "--heads", "--qkv", "--gates"].contains(&f.as_str()))
+    {
+        return Err(format!("unknown flag {unknown}\n{USAGE}").into());
+    }
+    let (repeat, heads, gates) = (has("--two-tokens"), has("--heads"), has("--gates"));
+    if gates && flags.len() > 1 {
+        return Err(format!("--gates is not combined with other flags\n{USAGE}").into());
+    }
+    let show_qkv = heads || repeat || has("--qkv");
     let (x, norm, down, up) = match args.as_slice() {
         [] => {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/layer0.safetensors");
@@ -205,7 +288,7 @@ fn main() -> Result<()> {
                 open(33)?.read(&format!("{PREFIX}input_mix_weight_up.weight"), None)?,
             )
         }
-        _ => return Err("usage: qwen-first-gate [--qkv | --two-tokens [--heads] | --heads] [checkpoint_dir token_id]".into()),
+        _ => return Err(USAGE.into()),
     };
     let full = WIDTH * STREAMS;
     if x.0 != [WIDTH]
@@ -219,7 +302,54 @@ fn main() -> Result<()> {
         )
         .into());
     }
-    let output = first_gate(&x.1, &norm.1, &down.1, &up.1);
+    let mixed = first_gate(&x.1, &norm.1, &down.1, &up.1);
+    if gates {
+        let names = ["in_proj_a.weight", "in_proj_b.weight", "A_log", "dt_bias"]
+            .map(|n| format!("{LINEAR_ATTN}{n}"));
+        let [proj_a, proj_b, a_log, dt_bias] = match args.first() {
+            // Negli shard ufficiali: in_proj_a/b nello shard 32, A_log e dt_bias nel 33.
+            Some(dir) => {
+                let open = |n| {
+                    Shard::open(&Path::new(dir).join(format!("model-{n:05}-of-00033.safetensors")))
+                };
+                let (mut s32, mut s33) = (open(32)?, open(33)?);
+                [
+                    s32.read(&names[0], None)?,
+                    s32.read(&names[1], None)?,
+                    s33.read(&names[2], None)?,
+                    s33.read(&names[3], None)?,
+                ]
+            }
+            None => {
+                let mut s = Shard::open(
+                    &Path::new(env!("CARGO_MANIFEST_DIR")).join("data/gates.safetensors"),
+                )?;
+                [
+                    s.read(&names[0], None)?,
+                    s.read(&names[1], None)?,
+                    s.read(&names[2], None)?,
+                    s.read(&names[3], None)?,
+                ]
+            }
+        };
+        if proj_a.0 != [V_HEADS, WIDTH]
+            || proj_b.0 != [V_HEADS, WIDTH]
+            || a_log.0 != [V_HEADS]
+            || dt_bias.0 != [V_HEADS]
+        {
+            return Err(format!(
+                "unexpected gate shapes: {:?} {:?} {:?} {:?}",
+                proj_a.0, proj_b.0, a_log.0, dt_bias.0
+            )
+            .into());
+        }
+        let g = delta_gates(&mixed, &proj_a.1, &proj_b.1, &a_log.1, &dt_bias.1);
+        println!(
+            "{}",
+            serde_json::json!({"log_decay": g.log_decay, "decay": g.decay, "beta": g.beta})
+        );
+        return Ok(());
+    }
     if show_qkv {
         let (projection, conv) = match args.first() {
             Some(dir) => {
@@ -241,7 +371,7 @@ fn main() -> Result<()> {
         if projection.0 != [8192, WIDTH] || conv.0 != [8192, 1, 4] {
             return Err(format!("unexpected QKV shapes: {:?}, {:?}", projection.0, conv.0).into());
         }
-        let raw = project(&projection.1, &output);
+        let raw = project(&projection.1, &mixed);
         let mut history = VecDeque::new();
         let mut steps = Vec::new();
         let count = if repeat { 2 } else { 1 };
@@ -267,7 +397,7 @@ fn main() -> Result<()> {
             println!("{}", steps[0]);
         }
     } else {
-        println!("{}", serde_json::to_string(&output)?);
+        println!("{}", serde_json::to_string(&mixed)?);
     }
     Ok(())
 }
