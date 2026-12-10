@@ -1,0 +1,34 @@
+# Gate di lettura del layer 0 di Qwen4-35B-A3B
+
+Eseguire nella directory gate:
+```sh
+cargo run --release
+python verify.py
+```
+Il programma Rust restituisce il vettore di 2048 componenti in JSON. La verifica richiede NumPy.
+Per leggere un altro ID dagli shard ufficiali 11, 32 e 33:
+```sh
+cargo run --release -- ./qwen4 42
+```
+Il file compatto contiene una copia dei tre tensori BF16 del gate di lettura e una sola riga della tabella degli embedding (ID originale 7, riga locale 0). Estratti via richieste HTTP Range dal checkpoint Qwen/Qwen4-35B-A3B, revisione c06f0c19d9411aba77f8d5948f69ae825c7161cb. La licenza originale è in data/LICENSE. Il calcolo avviene sulla CPU in FP32.
+
+## Proiezione QKV del primo token
+```sh
+cargo run --release -- --qkv
+python verify.py
+```
+Calcola il gate, la proiezione QKV, la convoluzione causale con storia zero e SiLU. Emette tre array JSON, prima della normalizzazione di Q e K nella regola delta. Il file data/qkv.safetensors contiene i due tensori BF16 originali dagli shard 31 e 32 della stessa revisione. Per un token iniziale diverso usare `cargo run --release -- --qkv ./qwen4 42` con gli shard 11, 31, 32 e 33. CPU FP32. La ricorrenza e la gestione della storia tra token successivi sono passaggi successivi.
+
+## Due token consecutivi identici
+`cargo run --release -- --two-tokens` produce due oggetti Q/K/V per la sequenza [7, 7].
+Il layer 0 riusa la stessa proiezione grezza per isolare la convoluzione.
+conv_step mantiene fino a tre proiezioni precedenti in ordine temporale.
+`python verify.py` confronta entrambe le posizioni con una convoluzione NumPy.
+`cargo test` controlla anche lo scorrimento della finestra dopo il quarto token.
+
+## Teste per la regola delta
+`cargo run --release -- --heads` prepara un token. Per due posizioni usare
+`cargo run --release -- --two-tokens --heads`. Ogni oggetto contiene query
+[16, 128], key [16, 128] e value [32, 128]. Q e K sono normalizzate per
+testa con x / sqrt(sum(x²) + 1e-6). Q è poi scalata per 1/sqrt(128).
+Ogni testa Q/K h servirà le teste V 2h e 2h+1 nella ricorrenza.
