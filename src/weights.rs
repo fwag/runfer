@@ -7,12 +7,9 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
 
 const EMBED_TOKENS: &str = "model.language_model.embed_tokens.weight";
-/// Name of the ID 7 row in the data/layer0.safetensors extract.
-const EXTRACT_TOKEN: usize = 7;
-const EXTRACT_EMBEDDING: &str = "embedding_id_7";
 
 pub enum WeightSource {
-    /// The extracts in data/: a few tensors and a single embedding (ID 7).
+    /// The extracts in data/: a few tensors and some embedding rows.
     Extracts(Vec<Shard>),
     /// A full checkpoint: the index says which shard holds each tensor.
     /// Shards are opened the first time they are needed.
@@ -26,7 +23,7 @@ pub enum WeightSource {
 impl WeightSource {
     pub fn extracts() -> Result<Self> {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let files = ["layer0", "qkv", "gates", "sky"]
+        let files = ["layer0", "qkv", "gates", "embedding"]
             .iter()
             .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
             .collect::<Result<Vec<_>>>()?;
@@ -84,13 +81,10 @@ impl WeightSource {
     /// The row of the embedding table for `token`.
     pub fn embedding(&mut self, token: usize, width: usize) -> Result<Vec<f32>> {
         let t = match self {
-            Self::Extracts(_) if token == EXTRACT_TOKEN => self
-                .shard_for(EXTRACT_EMBEDDING)?
-                .read_row(EXTRACT_EMBEDDING, 0)?,
             Self::Extracts(files) => {
-                // Other extracts list the original IDs of their rows in the metadata.
+                // The extract lists the original IDs of its rows in the metadata.
                 let key = format!("rows:{EMBED_TOKENS}");
-                let mut available = vec![EXTRACT_TOKEN];
+                let mut available = Vec::new();
                 let mut found = None;
                 for (n, file) in files.iter().enumerate() {
                     let Some(text) = file.metadata(&key) else {

@@ -7,6 +7,12 @@ import numpy as np
 
 root = Path(__file__).resolve().parent
 
+def read_metadata(path):
+    """The __metadata__ section of a safetensors header (string -> string)."""
+    with open(path, "rb") as f:
+        size, = struct.unpack("<Q", f.read(8))
+        return json.loads(f.read(size)).get("__metadata__", {})
+
 def read_safetensors(path):
     """All tensors of a file as FP32 arrays (BF16 converted without loss)."""
     data = path.read_bytes()
@@ -47,7 +53,10 @@ assert (len(rust7), len(rust77), len(rust_sky)) == (1, 2, 3)
 # --- Layer 0 mixed output for ID 7, in NumPy ---------------------------------
 layer0 = read_safetensors(root / "data/layer0.safetensors")
 prefix = "model.language_model.layers.0.attn_hyper_connection."
-x = layer0["embedding_id_7"][0]
+embed = "model.language_model.embed_tokens.weight"
+table_path = root / "data/embedding.safetensors"
+row_ids = json.loads(read_metadata(table_path)["rows:" + embed])
+x = read_safetensors(table_path)[embed][row_ids.index(7)]
 streams = np.tile(x, (4, 1))
 normalized = streams / np.sqrt(np.mean(streams**2, axis=1, keepdims=True) + 1e-6)
 normalized *= 1 + layer0[prefix + "hc_norm.weight"].reshape(4, -1)

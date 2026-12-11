@@ -10,7 +10,7 @@ Per leggere un altro ID da un checkpoint completo (la directory deve contenere `
 ```sh
 cargo run --release -- --tokens=42 ./qwen4
 ```
-Il file compatto contiene una copia dei tre tensori BF16 del gate di lettura e una sola riga della tabella degli embedding (ID originale 7, riga locale 0). Estratti via richieste HTTP Range dal checkpoint Qwen/Qwen4-35B-A3B, revisione c06f0c19d9411aba77f8d5948f69ae825c7161cb. La licenza originale è in data/LICENSE. Il calcolo avviene sulla CPU in FP32.
+Il file compatto contiene una copia dei tre tensori BF16 del gate di lettura; le righe della tabella degli embedding stanno in `data/embedding.safetensors` (ID originali 7, 1719, 12515, 369). Estratti via richieste HTTP Range dal checkpoint Qwen/Qwen4-35B-A3B, revisione c06f0c19d9411aba77f8d5948f69ae825c7161cb. La licenza originale è in data/LICENSE. Il calcolo avviene sulla CPU in FP32.
 
 ## Uscita del programma
 ```sh
@@ -69,10 +69,11 @@ tools/.venv/bin/python -I tools/tokens.py "the sky is"   # ids: [1719, 12515, 36
 ```
 `tools/extract.py` accetta anche `NOME=I,J,K`: scarica solo le fette I, J, K lungo la dimensione 0
 (righe di embedding, singoli esperti MoE) e registra gli indici nei metadati come `rows:NOME`.
-`data/sky.safetensors` contiene le righe 1719, 12515, 369 della tabella degli embedding:
+`data/embedding.safetensors` contiene le righe 7, 1719, 12515, 369 della tabella degli embedding
+(gli ID originali sono nei metadati `rows:`):
 ```sh
-tools/.venv/bin/python -I tools/extract.py data/sky.safetensors \
-    model.language_model.embed_tokens.weight=1719,12515,369
+tools/.venv/bin/python -I tools/extract.py data/embedding.safetensors \
+    model.language_model.embed_tokens.weight=7,1719,12515,369
 ```
 `data/golden_sky_layer0.safetensors` è l'oracolo del layer 0 per questi tre token (seq = 3):
 ```sh

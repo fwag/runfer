@@ -6,9 +6,9 @@ Usage:
 
 Tensors are spread over the same files as in the official index
 (model-000NN-of-00033.safetensors) and a model.safetensors.index.json is
-written. The embedding table has max(ID)+1 rows: only row 7 and the rows of
-"the sky is" (1719, 12515, 369) are real, the others are zero. The output must
-match the one computed from the extracts.
+written. The embedding table has max(ID)+1 rows: only the rows of
+data/embedding.safetensors (7, 1719, 12515, 369) are real, the others are
+zero. The output must match the one computed from the extracts.
 """
 import json
 import sys
@@ -39,15 +39,14 @@ def main():
     weights = {}
     for name in ("layer0", "qkv", "gates"):
         weights |= load_file(ROOT / f"data/{name}.safetensors")
-    # Real rows: ID 7 from layer0, the other IDs from the sky extract (rows: metadata).
-    sky_path = ROOT / "data/sky.safetensors"
-    sky = load_file(sky_path)[EMBED]
-    with safe_open(sky_path, "pt") as f:
-        sky_ids = json.loads(f.metadata()["rows:" + EMBED])
-    embedding = torch.zeros(max(sky_ids + [7]) + 1, 2048, dtype=torch.bfloat16)
-    embedding[7] = weights.pop("embedding_id_7")[0]
-    for row, token in enumerate(sky_ids):
-        embedding[token] = sky[row]
+    # Real rows: the IDs listed in the rows: metadata of the embedding extract.
+    path = ROOT / "data/embedding.safetensors"
+    rows = load_file(path)[EMBED]
+    with safe_open(path, "pt") as f:
+        ids = json.loads(f.metadata()["rows:" + EMBED])
+    embedding = torch.zeros(max(ids) + 1, 2048, dtype=torch.bfloat16)
+    for row, token in enumerate(ids):
+        embedding[token] = rows[row]
     weights[EMBED] = embedding
 
     weight_map = {}

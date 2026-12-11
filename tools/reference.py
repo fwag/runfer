@@ -12,8 +12,8 @@ delta-rule kernel. Those values are by definition the reference ones,
 whatever the code computing them says.
 
 Default sequence: [7, 7], checked by verify.py against `--tokens=7,7`.
-Embedding rows: token 7 comes from data/layer0.safetensors, the other tokens
-from data/sky.safetensors (rows selected with tools/extract.py NAME=I,J,K).
+Embedding rows: all tokens come from data/embedding.safetensors (rows selected
+with tools/extract.py NAME=I,J,K, listed in its rows: metadata).
 """
 import argparse
 import json
@@ -30,15 +30,12 @@ LAYER = "model.language_model.layers.0."
 EMBEDDING = "model.language_model.embed_tokens.weight"
 
 
-def embedding_row(token, weights):
-    """Embedding of one token ID, from whichever local extract contains it."""
-    if token == 7:
-        return weights["embedding_id_7"][0]
-    path = ROOT / "data/sky.safetensors"
-    with safe_open(path, "pt") as f:
+def embedding_row(token):
+    """Embedding of one token ID, from data/embedding.safetensors."""
+    with safe_open(ROOT / "data/embedding.safetensors", "pt") as f:
         ids = json.loads(f.metadata()["rows:" + EMBEDDING])
         if token not in ids:
-            raise SystemExit(f"token {token} not available: 7 and {ids} are the only extracted IDs "
+            raise SystemExit(f"token {token} not available: {ids} are the only extracted IDs "
                              "(see tools/extract.py NAME=I,J,K)")
         return f.get_tensor(EMBEDDING)[ids.index(token)].float()
 
@@ -79,7 +76,7 @@ def main():
     attn = load_module(ref.Qwen4MoeTextGatedDeltaNet(config, layer_idx=0), weights,
                        LAYER + "linear_attn.", ["in_proj_z.weight", "norm.weight", "out_proj.weight"])
 
-    x = torch.stack([embedding_row(t, weights) for t in sequence])[None]  # [batch=1, seq, 2048]
+    x = torch.stack([embedding_row(t) for t in sequence])[None]  # [batch=1, seq, 2048]
     hyper = x.repeat(1, 1, config.hc_count)               # as in Qwen4MoeTextModel: 4 equal streams
 
     # Intercept the arguments of the delta-rule kernel. forward() looks it up
