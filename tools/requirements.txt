@@ -1,4 +1,4 @@
-# Ambiente Python per l'oracolo (tools/reference.py). Installazione:
+# Python environment for the oracle (tools/reference.py). Setup:
 #   uv venv tools/.venv
 #   uv pip install --python tools/.venv -r tools/requirements.txt \
 #       --extra-index-url https://download.pytorch.org/whl/cpu

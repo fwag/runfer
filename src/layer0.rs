@@ -1,6 +1,6 @@
-//! Layer 0 di Qwen4-35B-A3B, dall'embedding ai coefficienti della regola delta.
+//! Layer 0 of Qwen4-35B-A3B, from the embedding to the delta-rule coefficients.
 //!
-//! I tre gruppi di pesi seguono i rami del calcolo:
+//! The three weight groups follow the branches of the computation:
 //!   embedding ─ first_gate (HyperConnWeights) ─► mixed
 //!   mixed ─ project + conv_step (QkvWeights) ─► Q, K, V
 //!   mixed ─ delta_gates (GateWeights) ─► log_decay, decay, beta
@@ -10,7 +10,7 @@ use crate::weights::WeightSource;
 use crate::Result;
 use std::collections::VecDeque;
 
-// Dimensioni dalla config ufficiale (data/config.json, text_config).
+// Dimensions from the official config (data/config.json, text_config).
 pub const WIDTH: usize = 2048; // hidden_size
 pub const STREAMS: usize = 4; // hc_count
 pub const RANK: usize = 256; // hc_lowrank
@@ -25,20 +25,20 @@ const QK_L2_EPS: f32 = 1e-6;
 const HYPER: &str = "model.language_model.layers.0.attn_hyper_connection.";
 const LINEAR_ATTN: &str = "model.language_model.layers.0.linear_attn.";
 
-/// Pesi del gate che combina i quattro stream residui (GatedResidual).
+/// Weights of the gate that combines the four residual streams (GatedResidual).
 pub struct HyperConnWeights {
     pub norm: Vec<f32>, // [STREAMS × WIDTH]
     pub down: Vec<f32>, // [RANK, STREAMS × WIDTH]
     pub up: Vec<f32>,   // [STREAMS × WIDTH, RANK]
 }
 
-/// Pesi del ramo Q/K/V: proiezione e convoluzione causale per canale.
+/// Weights of the Q/K/V branch: projection and per-channel causal convolution.
 pub struct QkvWeights {
     pub projection: Vec<f32>, // [2·QK_DIM + V_DIM, WIDTH]
     pub conv: Vec<f32>,       // [2·QK_DIM + V_DIM, 1, CONV_KERNEL]
 }
 
-/// Pesi dei coefficienti della Gated DeltaNet.
+/// Weights of the Gated DeltaNet coefficients.
 pub struct GateWeights {
     pub proj_a: Vec<f32>,  // [V_HEADS, WIDTH]
     pub proj_b: Vec<f32>,  // [V_HEADS, WIDTH]
@@ -87,8 +87,8 @@ impl GateWeights {
     }
 }
 
-/// Riferimento: Qwen4MoeTextGatedResidual. Combina i quattro stream in un
-/// solo vettore `mixed`, l'ingresso dell'attenzione.
+/// Reference: Qwen4MoeTextGatedResidual. Combines the four streams into a
+/// single vector `mixed`, the input of the attention block.
 pub fn first_gate(x: &[f32], w: &HyperConnWeights) -> Vec<f32> {
     // At layer zero all four residual streams start from the same embedding.
     let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + RMS_NORM_EPS).sqrt();
@@ -117,8 +117,8 @@ pub fn first_gate(x: &[f32], w: &HyperConnWeights) -> Vec<f32> {
     mixed
 }
 
-/// Convoluzione causale per canale seguita da SiLU. `history` conserva le
-/// ultime CONV_KERNEL - 1 proiezioni grezze, dalla più vecchia alla più recente.
+/// Per-channel causal convolution followed by SiLU. `history` keeps the last
+/// CONV_KERNEL - 1 raw projections, from oldest to most recent.
 pub fn conv_step(raw: &[f32], weights: &[f32], history: &mut VecDeque<Vec<f32>>) -> Vec<f32> {
     assert_eq!(weights.len(), raw.len() * CONV_KERNEL);
     let mut output = Vec::with_capacity(raw.len());
@@ -136,7 +136,7 @@ pub fn conv_step(raw: &[f32], weights: &[f32], history: &mut VecDeque<Vec<f32>>)
     output
 }
 
-/// Divide in teste da HEAD_DIM e porta ciascuna a norma L2 `scale`.
+/// Splits into HEAD_DIM-sized heads and scales each one to L2 norm `scale`.
 pub fn normalized_heads(values: &[f32], scale: f32) -> Vec<Vec<f32>> {
     assert_eq!(values.len() % HEAD_DIM, 0);
     values
@@ -149,19 +149,19 @@ pub fn normalized_heads(values: &[f32], scale: f32) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// Coefficienti della Gated DeltaNet: uno per testa V e per token. Da non
-/// confondere con first_gate, che mescola i quattro stream residui.
+/// Gated DeltaNet coefficients: one per V head and per token. Not to be
+/// confused with first_gate, which mixes the four residual streams.
 pub struct DeltaGates {
-    /// g del riferimento: logaritmo del decadimento, sempre <= 0.
+    /// `g` in the reference: logarithm of the decay, always <= 0.
     pub log_decay: Vec<f32>,
-    /// exp(log_decay) in (0, 1]: il fattore che moltiplica la memoria.
+    /// exp(log_decay) in (0, 1]: the factor that multiplies the memory.
     pub decay: Vec<f32>,
-    /// Intensità della scrittura nella memoria, in (0, 1).
+    /// Strength of the write into the memory, in (0, 1).
     pub beta: Vec<f32>,
 }
 
-/// Riferimento: beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias),
-/// con a = in_proj_a · mixed e b = in_proj_b · mixed (nessuna convoluzione).
+/// Reference: beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias),
+/// with a = in_proj_a · mixed and b = in_proj_b · mixed (no convolution).
 pub fn delta_gates(mixed: &[f32], w: &GateWeights) -> DeltaGates {
     let a = project(&w.proj_a, mixed);
     let b = project(&w.proj_b, mixed);
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn delta_gates_on_a_hand_checked_example() {
-        // Due teste, ingresso di 2 componenti. Testa 0: a = 1, b = 0. Testa 1: a = -1, b = 2.
+        // Two heads, 2-component input. Head 0: a = 1, b = 0. Head 1: a = -1, b = 2.
         let weights = GateWeights {
             proj_a: vec![1.0, 0.0, 1.0, -1.0],
             proj_b: vec![0.0, 0.0, 0.0, 1.0],
@@ -192,7 +192,7 @@ mod tests {
             dt_bias: vec![0.0, 1.0],
         };
         let gates = delta_gates(&[1.0, 2.0], &weights);
-        // Testa 0: -e^0 * softplus(1 + 0) = -ln(1 + e). Testa 1: -2 * softplus(-1 + 1) = -2 ln 2.
+        // Head 0: -e^0 * softplus(1 + 0) = -ln(1 + e). Head 1: -2 * softplus(-1 + 1) = -2 ln 2.
         let expected = [-(1.0 + 1.0_f32.exp()).ln(), -2.0 * 2.0_f32.ln()];
         for h in 0..2 {
             assert!((gates.log_decay[h] - expected[h]).abs() < 1e-6);

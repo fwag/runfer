@@ -16,7 +16,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "usage: qwen-first-gate [--qkv | --two-tokens [--heads] | --heads | --gates] [checkpoint_dir token_id]";
 
 fn main() -> Result<()> {
-    // I flag possono comparire in qualunque ordine; il resto sono argomenti posizionali.
+    // Flags may appear in any order; everything else is a positional argument.
     let (flags, args): (Vec<String>, Vec<String>) = std::env::args()
         .skip(1)
         .partition(|arg| arg.starts_with("--"));
@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     }
     let show_qkv = heads || repeat || has("--qkv");
 
-    // Default: estratti locali dell'ID 7. Altrimenti checkpoint completo e ID.
+    // Default: local extracts for ID 7. Otherwise a full checkpoint and an ID.
     let (mut source, token) = match args.as_slice() {
         [] => (WeightSource::extracts()?, 7),
         [dir, id] => (WeightSource::checkpoint(Path::new(dir))?, id.parse()?),
@@ -51,7 +51,7 @@ fn main() -> Result<()> {
         );
     } else if show_qkv {
         let qkv = QkvWeights::load(&mut source)?;
-        // Per [7, 7] la proiezione grezza è la stessa nelle due posizioni.
+        // For [7, 7] the raw projection is the same at both positions.
         let raw = project(&qkv.projection, &mixed);
         let mut history = VecDeque::new();
         let mut steps = Vec::new();

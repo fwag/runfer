@@ -1,4 +1,4 @@
-"""Confronta l'output Rust su ID 7 con una valutazione NumPy in FP32."""
+"""Compare the Rust output for ID 7 with a NumPy FP32 evaluation and the transformers oracle."""
 from pathlib import Path
 import json
 import struct
@@ -33,8 +33,8 @@ actual = np.array(json.loads(subprocess.check_output(
 )), dtype=np.float32)
 assert actual.shape == expected.shape == (2048,)
 np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
-print("Prime 5 componenti:", actual[:5])
-print("Errore assoluto massimo:", np.max(np.abs(actual - expected)))
+print("First 5 components:", actual[:5])
+print("Max absolute error:", np.max(np.abs(actual - expected)))
 
 # Compare end-to-end from the independently computed gate for a one-token prefix.
 raw = (root / "data/qkv.safetensors").read_bytes()
@@ -82,11 +82,11 @@ for i, step in enumerate(heads):
         if name == "query":
             ref = ref / np.sqrt(128)
         np.testing.assert_allclose(step[name], ref, rtol=2e-5, atol=2e-5)
-print("Teste Q/K/V verificate per entrambe le posizioni")
+print("Q/K/V heads verified at both positions")
 
-# --- Confronto con l'oracolo di transformers (tools/reference.py) -----------
-# Fin qui Rust e NumPy sono due trascrizioni della stessa interpretazione.
-# Qui il confronto è con i valori prodotti dal codice ufficiale.
+# --- Comparison with the transformers oracle (tools/reference.py) ----------
+# Up to here Rust and NumPy are two transcriptions of the same interpretation.
+# Here the comparison is against values produced by the official code.
 raw = (root / "data/golden_layer0.safetensors").read_bytes()
 length, = struct.unpack_from("<Q", raw)
 header = json.loads(raw[8:8 + length])
@@ -101,7 +101,7 @@ def report(label, actual, ref, tol=2e-5):
     actual = np.asarray(actual, dtype=np.float32)
     assert actual.shape == ref.shape, (label, actual.shape, ref.shape)
     np.testing.assert_allclose(actual, ref, rtol=tol, atol=tol, err_msg=label)
-    print(f"oracolo {label:18s} max_abs {np.max(np.abs(actual - ref)):.2e}")
+    print(f"oracle  {label:18s} max_abs {np.max(np.abs(actual - ref)):.2e}")
 
 report("mixed", actual, golden("mixed")[0], tol=1e-4)
 for i, step in enumerate(steps):
@@ -110,11 +110,11 @@ for i, step in enumerate(steps):
 for i, step in enumerate(heads):
     report(f"pos{i} query_heads", step["query"], golden("query_heads")[i])
     report(f"pos{i} key_heads", step["key"], golden("key_heads")[i])
-print("Rust coincide con l'oracolo transformers su entrambe le posizioni")
+print("Rust matches the transformers oracle at both positions")
 
-# --- Passo 1: decay e beta della Gated DeltaNet ------------------------------
+# --- Step 1: Gated DeltaNet decay and beta -----------------------------------
 def read_safetensors(path):
-    """Tutti i tensori di un file come array FP32 (BF16 convertito senza perdita)."""
+    """All tensors of a file as FP32 arrays (BF16 converted without loss)."""
     data = path.read_bytes()
     size, = struct.unpack_from("<Q", data)
     tensors = {}
@@ -133,9 +133,9 @@ def read_safetensors(path):
 
 w = read_safetensors(root / "data/gates.safetensors")
 linear = "model.language_model.layers.0.linear_attn."
-a = w[linear + "in_proj_a.weight"] @ expected          # expected = mixed calcolato in NumPy
+a = w[linear + "in_proj_a.weight"] @ expected          # expected = mixed computed in NumPy
 b = w[linear + "in_proj_b.weight"] @ expected
-# softplus stabile: log(1 + e^x) = max(x, 0) + log1p(e^-|x|)
+# stable softplus: log(1 + e^x) = max(x, 0) + log1p(e^-|x|)
 softplus = np.maximum(a + w[linear + "dt_bias"], 0) + np.log1p(np.exp(-np.abs(a + w[linear + "dt_bias"])))
 numpy_gates = {
     "log_decay": -np.exp(w[linear + "A_log"]) * softplus,
@@ -151,7 +151,7 @@ for name in ("log_decay", "decay", "beta"):
     assert rust.shape == (32,)
     np.testing.assert_allclose(rust, numpy_gates[name], rtol=2e-5, atol=2e-5, err_msg=name)
     print(f"numpy   {name:18s} max_abs {np.max(np.abs(rust - numpy_gates[name])):.2e}")
-    # La sequenza dell'oracolo è [7, 7]: i coefficienti non passano dalla
-    # convoluzione, quindi sono uguali nelle due posizioni. Confronto con la prima.
+    # The oracle sequence is [7, 7]: the coefficients skip the convolution,
+    # so they are equal at both positions. Compare with the first one.
     report(name, rust, golden(name)[0])
-print("Testa 0:", {k: float(rust_gates[k][0]) for k in ("log_decay", "decay", "beta")})
+print("Head 0:", {k: float(rust_gates[k][0]) for k in ("log_decay", "decay", "beta")})

@@ -1,15 +1,15 @@
-"""Oracolo: attivazioni del layer 0 calcolate dal codice ufficiale di transformers.
+"""Oracle: layer 0 activations computed by the official transformers code.
 
-Uso (venv creato da tools/requirements.txt):
-    tools/.venv/bin/python tools/reference.py   # scrive data/golden_layer0.safetensors
+Usage (venv created from tools/requirements.txt):
+    tools/.venv/bin/python tools/reference.py   # writes data/golden_layer0.safetensors
 
-Il punto è NON reimplementare la matematica. Si istanziano i moduli veri del
-layer 0 (Qwen4MoeTextGatedResidual e Qwen4MoeTextGatedDeltaNet), si caricano
-solo i pesi estratti e si intercettano gli argomenti che il layer passa al
-kernel della regola delta. Quei valori sono per definizione quelli del
-riferimento, qualunque cosa ci sia scritta dentro.
+The point is NOT to reimplement the math. We instantiate the real layer 0
+modules (Qwen4MoeTextGatedResidual and Qwen4MoeTextGatedDeltaNet), load only
+the extracted weights and intercept the arguments the layer passes to the
+delta-rule kernel. Those values are by definition the reference ones,
+whatever the code computing them says.
 
-Sequenza: [7, 7], le due posizioni della modalità --two-tokens.
+Sequence: [7, 7], the two positions of the --two-tokens mode.
 """
 import json
 from pathlib import Path
@@ -25,7 +25,7 @@ SEQUENCE = [7, 7]
 
 
 def load_weights():
-    """Unisce gli estratti locali; i valori BF16 diventano FP32 senza perdita."""
+    """Merge the local extracts; BF16 values become FP32 without loss."""
     weights = {}
     for name in ("layer0", "qkv", "gates"):
         weights |= load_file(ROOT / f"data/{name}.safetensors")
@@ -33,36 +33,36 @@ def load_weights():
 
 
 def load_module(module, weights, prefix, allowed_missing):
-    """Carica i pesi con quel prefisso e controlla quali restano casuali."""
+    """Load the weights with that prefix and check which ones stay random."""
     state = {k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)}
     result = module.load_state_dict(state, strict=False)
     assert not result.unexpected_keys, result.unexpected_keys
-    # I pesi mancanti restano all'inizializzazione casuale: va bene solo se
-    # vengono usati DOPO i punti che salviamo.
+    # Missing weights keep their random initialization: that is fine only if
+    # they are used AFTER the points we save.
     assert set(result.missing_keys) == set(allowed_missing), result.missing_keys
     return module.eval()
 
 
 def main():
-    torch.manual_seed(0)  # i pesi non caricati restano casuali ma riproducibili
+    torch.manual_seed(0)  # weights not loaded stay random but reproducible
     config = Qwen4MoeTextConfig(**json.loads((ROOT / "data/config.json").read_text())["text_config"])
     weights = load_weights()
 
-    # block_inject_weight serve solo per reiniettare l'uscita: non ci interessa.
+    # block_inject_weight only re-injects the output: not needed here.
     gate = load_module(ref.Qwen4MoeTextGatedResidual(config), weights,
                        LAYER + "attn_hyper_connection.", ["block_inject_weight.weight"])
-    # in_proj_z, norm e out_proj agiscono dopo la regola delta: non ci interessano.
+    # in_proj_z, norm and out_proj act after the delta rule: not needed here.
     attn = load_module(ref.Qwen4MoeTextGatedDeltaNet(config, layer_idx=0), weights,
                        LAYER + "linear_attn.", ["in_proj_z.weight", "norm.weight", "out_proj.weight"])
 
-    # L'estratto contiene solo la riga dell'ID 7: la sequenza [7, 7] la ripete.
+    # The extract only has the row for ID 7: the sequence [7, 7] repeats it.
     assert set(SEQUENCE) == {7}
     embedding = weights["embedding_id_7"][0]
     x = embedding.expand(1, len(SEQUENCE), -1)            # [batch=1, seq=2, 2048]
-    hyper = x.repeat(1, 1, config.hc_count)               # come Qwen4MoeTextModel: 4 stream uguali
+    hyper = x.repeat(1, 1, config.hc_count)               # as in Qwen4MoeTextModel: 4 equal streams
 
-    # Intercetta gli argomenti del kernel della regola delta. forward() lo cerca
-    # per nome nel modulo, quindi basta sostituire il nome nel modulo.
+    # Intercept the arguments of the delta-rule kernel. forward() looks it up
+    # by name in the module, so replacing that module attribute is enough.
     captured = {}
     original = ref.torch_chunk_gated_delta_rule
 
@@ -76,21 +76,21 @@ def main():
             mixed, _, _ = gate(hyper)
             attn(mixed, cache=None)
     finally:
-        ref.torch_chunk_gated_delta_rule = original  # ripristina anche in caso di errore
-    assert captured, "il kernel intercettato non è stato chiamato"
+        ref.torch_chunk_gated_delta_rule = original  # restore even if an error occurs
+    assert captured, "the intercepted kernel was not called"
 
-    # Le teste normalizzate si calcolano dentro il kernel: usiamo la stessa
-    # funzione l2norm del riferimento e la stessa scala 1/sqrt(128).
+    # The normalized heads are computed inside the kernel: use the reference's
+    # own l2norm function and the same 1/sqrt(128) scale.
     q, k = captured["query"][0], captured["key"][0]       # [seq, 16, 128]
     golden = {
         "mixed": mixed[0],                                 # [seq, 2048]
-        "query": q.flatten(-2),                            # [seq, 2048], dopo conv+SiLU
+        "query": q.flatten(-2),                            # [seq, 2048], after conv+SiLU
         "key": k.flatten(-2),
         "value": captured["value"][0].flatten(-2),         # [seq, 4096]
         "query_heads": ref.l2norm(q) * q.shape[-1] ** -0.5,  # [seq, 16, 128]
         "key_heads": ref.l2norm(k),
-        "log_decay": captured["g"][0],                     # [seq, 32]  g del riferimento
-        "decay": captured["g"][0].exp(),                   # [seq, 32]  moltiplicatore dello stato
+        "log_decay": captured["g"][0],                     # [seq, 32]  g in the reference
+        "decay": captured["g"][0].exp(),                   # [seq, 32]  state multiplier
         "beta": captured["beta"][0],                       # [seq, 32]
     }
     golden = {k: v.float().contiguous() for k, v in golden.items()}
@@ -98,8 +98,8 @@ def main():
     save_file(golden, out, metadata={"sequence": json.dumps(SEQUENCE),
                                      "source": "transformers qwen4_moe, CPU FP32"})
     for name, value in golden.items():
-        print(f"{name:12s} {list(value.shape)}  primi: {value.flatten()[:3].tolist()}")
-    print("scritto", out.relative_to(ROOT))
+        print(f"{name:12s} {list(value.shape)}  first: {value.flatten()[:3].tolist()}")
+    print("wrote", out.relative_to(ROOT))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,11 @@
-"""Stampa l'header JSON di un file safetensors, da usare con jq.
+"""Print the JSON header of a safetensors file, for use with jq.
 
-Uso:
+Usage:
     python3 tools/inspect.py data/gates.safetensors | jq 'map_values(.shape?)'
 
-Il formato: 8 byte little-endian con la lunghezza dell'header, poi l'header
-JSON (nome -> dtype, shape, data_offsets), poi i dati. Legge solo l'header.
-Nessuna dipendenza oltre la libreria standard.
+Format: 8 little-endian bytes with the header length, then the JSON header
+(name -> dtype, shape, data_offsets), then the data. Only the header is read.
+No dependencies beyond the standard library.
 """
 import json
 import struct

@@ -1,7 +1,7 @@
-//! Operazioni elementari, senza riferimenti al modello.
+//! Elementary operations, independent of the model.
 
-/// Prodotto matrice-vettore. `matrix` è in ordine riga per riga, con righe
-/// lunghe quanto `input`: l'uscita ha una componente per riga.
+/// Matrix-vector product. `matrix` is row-major with rows as long as
+/// `input`: the output has one component per row.
 pub fn project(matrix: &[f32], input: &[f32]) -> Vec<f32> {
     matrix
         .chunks_exact(input.len())
@@ -13,7 +13,7 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// log(1 + e^x) senza overflow: per x grande e^x diventerebbe infinito.
+/// log(1 + e^x) without overflow: for large x, e^x would become infinite.
 pub fn softplus(x: f32) -> f32 {
     x.max(0.0) + (-x.abs()).exp().ln_1p()
 }
@@ -27,6 +27,6 @@ mod tests {
         for x in [-30.0_f32, -2.0, 0.0, 0.5, 3.0] {
             assert!((softplus(x) - (1.0 + x.exp()).ln()).abs() < 1e-6);
         }
-        assert_eq!(softplus(1000.0), 1000.0); // la formula diretta darebbe inf
+        assert_eq!(softplus(1000.0), 1000.0); // the direct formula would give inf
     }
 }

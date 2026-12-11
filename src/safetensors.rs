@@ -1,5 +1,5 @@
-//! Lettore minimale del formato safetensors: 8 byte con la lunghezza
-//! dell'header, header JSON (nome -> dtype, shape, offset), poi i dati.
+//! Minimal safetensors reader: 8 bytes with the header length, a JSON
+//! header (name -> dtype, shape, offsets), then the data.
 
 use crate::Result;
 use serde_json::Value;
@@ -9,13 +9,13 @@ use std::{
     path::Path,
 };
 
-/// Un tensore convertito in FP32, con la sua shape.
+/// A tensor converted to FP32, with its shape.
 pub struct Tensor {
     pub shape: Vec<usize>,
     pub data: Vec<f32>,
 }
 
-/// Un file safetensors aperto: l'header è in memoria, i dati restano su disco.
+/// An open safetensors file: the header is in memory, the data stays on disk.
 pub struct Shard {
     file: File,
     header: Value,
@@ -43,12 +43,12 @@ impl Shard {
         self.header.get(name).is_some()
     }
 
-    /// L'intero tensore.
+    /// The whole tensor.
     pub fn read(&mut self, name: &str) -> Result<Tensor> {
         self.read_part(name, None)
     }
 
-    /// Una sola riga di una matrice 2D, per esempio un embedding.
+    /// A single row of a 2D matrix, for example an embedding.
     pub fn read_row(&mut self, name: &str, row: usize) -> Result<Tensor> {
         self.read_part(name, Some(row))
     }
@@ -90,7 +90,7 @@ impl Shard {
         let mut bytes = vec![0; count];
         self.file.read_exact(&mut bytes)?;
         let data = match dtype {
-            // BF16 sono i 16 bit alti di un FP32: basta spostarli a sinistra.
+            // BF16 is the upper 16 bits of an FP32: shifting left is enough.
             "BF16" => bytes
                 .chunks_exact(2)
                 .map(|p| f32::from_bits(u32::from(u16::from_le_bytes([p[0], p[1]])) << 16))

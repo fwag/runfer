@@ -1,5 +1,5 @@
-//! Da dove arrivano i pesi. Il calcolo chiede un tensore per nome e shape
-//! attesa, senza sapere in quale file si trovi.
+//! Where the weights come from. The computation asks for a tensor by name and
+//! expected shape, without knowing which file holds it.
 
 use crate::safetensors::Shard;
 use crate::Result;
@@ -7,15 +7,15 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
 
 const EMBED_TOKENS: &str = "model.language_model.embed_tokens.weight";
-/// Nome della riga dell'ID 7 negli estratti di data/layer0.safetensors.
+/// Name of the ID 7 row in the data/layer0.safetensors extract.
 const EXTRACT_TOKEN: usize = 7;
 const EXTRACT_EMBEDDING: &str = "embedding_id_7";
 
 pub enum WeightSource {
-    /// Gli estratti in data/: pochi tensori e un solo embedding (ID 7).
+    /// The extracts in data/: a few tensors and a single embedding (ID 7).
     Extracts(Vec<Shard>),
-    /// Un checkpoint completo: l'indice dice in quale shard sta ogni tensore.
-    /// Gli shard si aprono la prima volta che servono.
+    /// A full checkpoint: the index says which shard holds each tensor.
+    /// Shards are opened the first time they are needed.
     Checkpoint {
         dir: PathBuf,
         weight_map: HashMap<String, String>,
@@ -46,13 +46,13 @@ impl WeightSource {
         })
     }
 
-    /// Il file che contiene `name`, aperto.
+    /// The open file that contains `name`.
     fn shard_for(&mut self, name: &str) -> Result<&mut Shard> {
         match self {
             Self::Extracts(files) => files
                 .iter_mut()
                 .find(|f| f.contains(name))
-                .ok_or_else(|| format!("{name} non è negli estratti di data/").into()),
+                .ok_or_else(|| format!("{name} is not in the data/ extracts").into()),
             Self::Checkpoint {
                 dir,
                 weight_map,
@@ -60,7 +60,7 @@ impl WeightSource {
             } => {
                 let file = weight_map
                     .get(name)
-                    .ok_or_else(|| format!("{name} non è nell'indice"))?;
+                    .ok_or_else(|| format!("{name} is not in the index"))?;
                 Ok(match shards.entry(file.clone()) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
@@ -72,20 +72,20 @@ impl WeightSource {
         }
     }
 
-    /// Legge un tensore e controlla che abbia la shape attesa.
+    /// Reads a tensor and checks that it has the expected shape.
     pub fn tensor(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let t = self.shard_for(name)?.read(name)?;
         if t.shape != shape {
-            return Err(format!("{name}: shape {:?}, attesa {shape:?}", t.shape).into());
+            return Err(format!("{name}: shape {:?}, expected {shape:?}", t.shape).into());
         }
         Ok(t.data)
     }
 
-    /// La riga della tabella degli embedding per `token`.
+    /// The row of the embedding table for `token`.
     pub fn embedding(&mut self, token: usize, width: usize) -> Result<Vec<f32>> {
         let t = match self {
             Self::Extracts(_) if token != EXTRACT_TOKEN => {
-                return Err(format!("gli estratti contengono solo l'ID {EXTRACT_TOKEN}").into())
+                return Err(format!("the extracts only contain ID {EXTRACT_TOKEN}").into())
             }
             Self::Extracts(_) => self
                 .shard_for(EXTRACT_EMBEDDING)?
@@ -95,7 +95,7 @@ impl WeightSource {
                 .read_row(EMBED_TOKENS, token)?,
         };
         if t.shape != [width] {
-            return Err(format!("embedding: shape {:?}, attesa [{width}]", t.shape).into());
+            return Err(format!("embedding: shape {:?}, expected [{width}]", t.shape).into());
         }
         Ok(t.data)
     }

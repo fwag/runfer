@@ -1,13 +1,13 @@
-"""Crea un finto checkpoint con gli estratti locali, per provare il ramo "shard".
+"""Build a fake checkpoint from the local extracts, to test the checkpoint path.
 
-Uso:
+Usage:
     tools/.venv/bin/python tools/make_test_shards.py DIRECTORY
     cargo run --release -- --gates DIRECTORY 7
 
-I tensori vengono distribuiti negli stessi file dell'indice ufficiale
-(model-000NN-of-00033.safetensors) e viene scritto un
-model.safetensors.index.json. La tabella degli embedding ha 8 righe: solo la
-riga 7 è vera, le altre sono zero. L'output deve coincidere con gli estratti.
+Tensors are spread over the same files as in the official index
+(model-000NN-of-00033.safetensors) and a model.safetensors.index.json is
+written. The embedding table has 8 rows: only row 7 is real, the others are
+zero. The output must match the one computed from the extracts.
 """
 import json
 import sys
@@ -47,9 +47,9 @@ def main():
         filename = f"model-{number:05}-of-00033.safetensors"
         save_file({n: weights[n].contiguous() for n in names}, out / filename)
         weight_map |= {n: filename for n in names}
-    index = {"metadata": {"note": "finto checkpoint di test"}, "weight_map": weight_map}
+    index = {"metadata": {"note": "fake test checkpoint"}, "weight_map": weight_map}
     (out / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))
-    print("scritto", out)
+    print("wrote", out)
 
 
 if __name__ == "__main__":
