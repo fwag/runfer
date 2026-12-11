@@ -11,7 +11,7 @@ the extracted weights and intercept the arguments the layer passes to the
 delta-rule kernel. Those values are by definition the reference ones,
 whatever the code computing them says.
 
-Default sequence: [7, 7], the two positions of the --two-tokens mode.
+Default sequence: [7, 7], checked by verify.py against `--tokens=7,7`.
 Embedding rows: token 7 comes from data/layer0.safetensors, the other tokens
 from data/sky.safetensors (rows selected with tools/extract.py NAME=I,J,K).
 """

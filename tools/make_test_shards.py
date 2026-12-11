@@ -2,7 +2,7 @@
 
 Usage:
     tools/.venv/bin/python tools/make_test_shards.py DIRECTORY
-    cargo run --release -- --gates DIRECTORY 7
+    cargo run --release -- --tokens=1719,12515,369 DIRECTORY
 
 Tensors are spread over the same files as in the official index
 (model-000NN-of-00033.safetensors) and a model.safetensors.index.json is

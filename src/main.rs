@@ -10,22 +10,16 @@ use weights::WeightSource;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--qkv | --heads] [--gates] [checkpoint_dir [token_id]]
-  no part flag: the hyper_mix output (`mixed`) of each token
-  --qkv    query/key/value after the convolution
-  --heads  query/key/value as normalized heads (not with --qkv)
-  --gates  log_decay/decay/beta
-  checkpoint_dir alone requires --tokens=; with token_id it runs that single token";
+const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [checkpoint_dir]
+  --tokens=A,B,C  the token IDs of the sequence (default: 7)
+  checkpoint_dir  read the weights from a full checkpoint instead of data/
+  output: a JSON array with one object per position, with the keys
+  mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta";
 
 /// What the command line asks for.
 #[derive(Debug)]
 struct Options {
     tokens: Vec<usize>,
-    /// True if the output is an array with one value per position.
-    array: bool,
-    qkv: bool,
-    heads: bool,
-    gates: bool,
     /// Checkpoint directory; `None` means the local extracts.
     dir: Option<String>,
 }
@@ -40,65 +34,40 @@ impl Options {
             if let Some(list) = flag.strip_prefix("--tokens=") {
                 let ids = list.split(',').map(|id| id.parse());
                 tokens = Some(ids.collect::<std::result::Result<Vec<usize>, _>>()?);
-            } else if !["--qkv", "--heads", "--gates"].contains(&flag.as_str()) {
+            } else {
                 return Err(format!("unknown flag {flag}\n{USAGE}").into());
             }
         }
-        let has = |name: &str| flags.iter().any(|f| f == name);
-        let (qkv, heads, gates) = (has("--qkv"), has("--heads"), has("--gates"));
-        if qkv && heads {
-            return Err(format!("--qkv and --heads both define query/key/value\n{USAGE}").into());
-        }
 
-        let array = tokens.is_some();
-        let (dir, tokens) = match (positional.as_slice(), tokens) {
-            ([], tokens) => (None, tokens.unwrap_or(vec![7])),
-            ([dir], Some(tokens)) => (Some(dir.clone()), tokens),
-            ([_], None) => return Err(format!("a checkpoint needs --tokens=\n{USAGE}").into()),
-            ([dir, id], None) => (Some(dir.clone()), vec![id.parse()?]),
-            ([_, _], Some(_)) => {
-                return Err(format!("--tokens= is not combined with a token_id\n{USAGE}").into())
-            }
+        let dir = match positional.as_slice() {
+            [] => None,
+            [dir] => Some(dir.clone()),
             _ => return Err(USAGE.into()),
         };
         Ok(Self {
-            tokens,
-            array,
-            qkv,
-            heads,
-            gates,
+            tokens: tokens.unwrap_or(vec![7]),
             dir,
         })
     }
 }
 
-/// The JSON value of one position: `mixed` by default, otherwise an object
-/// with the keys of the requested parts.
-fn position_json(out: &TokenOutputs, options: &Options) -> Value {
-    if !(options.qkv || options.heads || options.gates) {
-        return json!(out.mixed);
-    }
+/// The JSON object of one position. The keys are named like the tensors of
+/// the oracle files `data/golden_*.safetensors`.
+fn position_json(out: &TokenOutputs) -> Value {
+    let query_scale = 1.0 / (HEAD_DIM as f32).sqrt();
     let mut map = Map::new();
-    if options.heads {
-        let query_scale = 1.0 / (HEAD_DIM as f32).sqrt();
-        map.insert(
-            "query".into(),
-            json!(normalized_heads(&out.query, query_scale)),
-        );
-        map.insert("key".into(), json!(normalized_heads(&out.key, 1.0)));
-        let value: Vec<&[f32]> = out.value.chunks_exact(HEAD_DIM).collect();
-        map.insert("value".into(), json!(value));
-    }
-    if options.qkv {
-        map.insert("query".into(), json!(out.query));
-        map.insert("key".into(), json!(out.key));
-        map.insert("value".into(), json!(out.value));
-    }
-    if options.gates {
-        map.insert("log_decay".into(), json!(out.gates.log_decay));
-        map.insert("decay".into(), json!(out.gates.decay));
-        map.insert("beta".into(), json!(out.gates.beta));
-    }
+    map.insert("mixed".into(), json!(out.mixed));
+    map.insert("query".into(), json!(out.query));
+    map.insert("key".into(), json!(out.key));
+    map.insert("value".into(), json!(out.value));
+    map.insert(
+        "query_heads".into(),
+        json!(normalized_heads(&out.query, query_scale)),
+    );
+    map.insert("key_heads".into(), json!(normalized_heads(&out.key, 1.0)));
+    map.insert("log_decay".into(), json!(out.gates.log_decay));
+    map.insert("decay".into(), json!(out.gates.decay));
+    map.insert("beta".into(), json!(out.gates.beta));
     Value::Object(map)
 }
 
@@ -116,14 +85,10 @@ fn main() -> Result<()> {
     for &token in &options.tokens {
         let x = source.embedding(token, WIDTH)?;
         let out = layer.step(&x, &mut state);
-        positions.push(position_json(&out, &options));
+        positions.push(position_json(&out));
     }
 
-    if options.array {
-        println!("{}", Value::Array(positions));
-    } else {
-        println!("{}", positions[0]);
-    }
+    println!("{}", Value::Array(positions));
     Ok(())
 }
 
@@ -136,21 +101,29 @@ mod tests {
     }
 
     #[test]
-    fn parses_tokens_and_parts() {
-        let o = parse(&["--heads", "--tokens=1719,12515,369", "--gates"]).unwrap();
+    fn parses_tokens_and_positionals() {
+        let o = parse(&["--tokens=1719,12515,369"]).unwrap();
         assert_eq!(o.tokens, [1719, 12515, 369]);
-        assert!(o.array && o.heads && o.gates && !o.qkv && o.dir.is_none());
-        // Legacy form: checkpoint plus a single token, printed without an array.
-        let o = parse(&["--qkv", "dir", "42"]).unwrap();
-        assert_eq!((o.tokens, o.array), (vec![42], false));
+        assert!(o.dir.is_none());
+        // No arguments: the local extracts with the default token.
+        let o = parse(&[]).unwrap();
+        assert_eq!((o.tokens, o.dir), (vec![7], None));
+        // A checkpoint with --tokens=, in any order.
+        let o = parse(&["dir", "--tokens=1,2"]).unwrap();
+        assert_eq!((o.tokens, o.dir), (vec![1, 2], Some("dir".to_string())));
+        // A checkpoint alone uses the default token.
+        let o = parse(&["dir"]).unwrap();
+        assert_eq!((o.tokens, o.dir), (vec![7], Some("dir".to_string())));
     }
 
     #[test]
     fn rejects_inconsistent_arguments() {
-        assert!(parse(&["--qkv", "--heads"]).is_err());
-        assert!(parse(&["dir"]).is_err());
-        assert!(parse(&["--tokens=1,2", "dir", "3"]).is_err());
+        for old_flag in ["--qkv", "--heads", "--gates", "--two-tokens"] {
+            assert!(parse(&[old_flag]).is_err(), "{old_flag}");
+        }
+        // The old single token_id after the directory is gone.
+        assert!(parse(&["dir", "42"]).is_err());
         assert!(parse(&["--tokens=1,x"]).is_err());
-        assert!(parse(&["--two-tokens"]).is_err());
+        assert!(parse(&["a", "b", "c"]).is_err());
     }
 }
