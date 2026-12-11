@@ -56,7 +56,7 @@ for name, ref in zip(("query", "key", "value"), np.split(activated, [2048, 4096]
     print(name, "shape", result.shape, "max_abs", np.max(np.abs(result - ref)))
 
 steps = json.loads(subprocess.check_output(
-    ["cargo", "run", "--release", "--quiet", "--", "--two-tokens"], cwd=root
+    ["cargo", "run", "--release", "--quiet", "--", "--tokens=7,7", "--qkv"], cwd=root
 ))
 assert len(steps) == 2 and steps[0] == outputs
 pair = np.stack([projected, projected], axis=1)
@@ -71,7 +71,7 @@ for i, step in enumerate(steps):
     print("position", i, "Q[0]", values[0], "max_abs", np.max(np.abs(values - ref_pair[:, i])))
 
 heads = json.loads(subprocess.check_output(
-    ["cargo", "run", "--release", "--quiet", "--", "--two-tokens", "--heads"], cwd=root
+    ["cargo", "run", "--release", "--quiet", "--", "--tokens=7,7", "--heads"], cwd=root
 ))
 assert len(heads) == 2
 for i, step in enumerate(heads):
@@ -157,7 +157,6 @@ for name in ("log_decay", "decay", "beta"):
 print("Head 0:", {k: float(rust_gates[k][0]) for k in ("log_decay", "decay", "beta")})
 
 # --- Real prompt "the sky is" (token IDs 1719, 12515, 369) -------------------
-# Oracle only: Rust does not support these tokens yet, so cargo is not called.
 sky = read_safetensors(root / "data/golden_sky_layer0.safetensors")
 expected_shapes = {
     "mixed": (3, 2048), "query": (3, 2048), "key": (3, 2048), "value": (3, 4096),
@@ -171,3 +170,20 @@ for name in ("mixed", "beta"):
         assert not np.allclose(sky[name][i], sky[name][j]), (name, i, j)
 print("sky oracle: shapes ok, the three positions are distinct")
 print("sky beta[:, :3]:", sky["beta"][:, :3].tolist())
+
+def run_sky(*flags):
+    return json.loads(subprocess.check_output(
+        ["cargo", "run", "--release", "--quiet", "--", "--tokens=1719,12515,369", *flags],
+        cwd=root,
+    ))
+
+sky_mixed = run_sky()
+sky_qkv_gates = run_sky("--qkv", "--gates")
+sky_heads = run_sky("--heads")
+assert len(sky_mixed) == len(sky_qkv_gates) == len(sky_heads) == 3
+report("sky mixed", sky_mixed, sky["mixed"], tol=1e-4)
+for name in ("query", "key", "value", "log_decay", "decay", "beta"):
+    report(f"sky {name}", [p[name] for p in sky_qkv_gates], sky[name])
+report("sky query_heads", [p["query"] for p in sky_heads], sky["query_heads"])
+report("sky key_heads", [p["key"] for p in sky_heads], sky["key_heads"])
+print("Rust matches the transformers oracle at all 3 positions of 'the sky is'")

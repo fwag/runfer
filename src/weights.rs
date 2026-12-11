@@ -26,7 +26,7 @@ pub enum WeightSource {
 impl WeightSource {
     pub fn extracts() -> Result<Self> {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let files = ["layer0", "qkv", "gates"]
+        let files = ["layer0", "qkv", "gates", "sky"]
             .iter()
             .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
             .collect::<Result<Vec<_>>>()?;
@@ -84,12 +84,32 @@ impl WeightSource {
     /// The row of the embedding table for `token`.
     pub fn embedding(&mut self, token: usize, width: usize) -> Result<Vec<f32>> {
         let t = match self {
-            Self::Extracts(_) if token != EXTRACT_TOKEN => {
-                return Err(format!("the extracts only contain ID {EXTRACT_TOKEN}").into())
-            }
-            Self::Extracts(_) => self
+            Self::Extracts(_) if token == EXTRACT_TOKEN => self
                 .shard_for(EXTRACT_EMBEDDING)?
                 .read_row(EXTRACT_EMBEDDING, 0)?,
+            Self::Extracts(files) => {
+                // Other extracts list the original IDs of their rows in the metadata.
+                let key = format!("rows:{EMBED_TOKENS}");
+                let mut available = vec![EXTRACT_TOKEN];
+                let mut found = None;
+                for (n, file) in files.iter().enumerate() {
+                    let Some(text) = file.metadata(&key) else {
+                        continue;
+                    };
+                    let ids: Vec<usize> = serde_json::from_str(text)?;
+                    match ids.iter().position(|id| *id == token) {
+                        Some(row) => found = Some((n, row)),
+                        None => available.extend(ids),
+                    }
+                }
+                let Some((n, row)) = found else {
+                    return Err(format!(
+                        "token {token} is not in the extracts, available IDs: {available:?}"
+                    )
+                    .into());
+                };
+                files[n].read_row(EMBED_TOKENS, row)?
+            }
             Self::Checkpoint { .. } => self
                 .shard_for(EMBED_TOKENS)?
                 .read_row(EMBED_TOKENS, token)?,

@@ -178,6 +178,56 @@ pub fn delta_gates(mixed: &[f32], w: &GateWeights) -> DeltaGates {
     }
 }
 
+/// All the layer 0 weights used so far.
+pub struct Layer0 {
+    pub hyper: HyperConnWeights,
+    pub qkv: QkvWeights,
+    pub gates: GateWeights,
+}
+
+/// What layer 0 remembers between the tokens of one sequence. For now only
+/// the convolution history; the recurrent memory will be added here.
+#[derive(Default)]
+pub struct Layer0State {
+    history: VecDeque<Vec<f32>>,
+}
+
+/// Everything layer 0 computes for one token, before the delta rule.
+pub struct TokenOutputs {
+    pub mixed: Vec<f32>, // [WIDTH]
+    pub query: Vec<f32>, // [QK_DIM], after conv + SiLU, before the L2 norm
+    pub key: Vec<f32>,   // [QK_DIM]
+    pub value: Vec<f32>, // [V_DIM]
+    pub gates: DeltaGates,
+}
+
+impl Layer0 {
+    pub fn load(src: &mut WeightSource) -> Result<Self> {
+        Ok(Self {
+            hyper: HyperConnWeights::load(src)?,
+            qkv: QkvWeights::load(src)?,
+            gates: GateWeights::load(src)?,
+        })
+    }
+
+    /// Processes one token. `x` is its embedding; `state` carries the
+    /// history of the previous tokens of the same sequence.
+    pub fn step(&self, x: &[f32], state: &mut Layer0State) -> TokenOutputs {
+        let mixed = hyper_mix(x, &self.hyper);
+        let raw = project(&self.qkv.projection, &mixed);
+        let activated = conv_step(&raw, &self.qkv.conv, &mut state.history);
+        let (query, rest) = activated.split_at(QK_DIM);
+        let (key, value) = rest.split_at(QK_DIM);
+        TokenOutputs {
+            query: query.to_vec(),
+            key: key.to_vec(),
+            value: value.to_vec(),
+            gates: delta_gates(&mixed, &self.gates),
+            mixed,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

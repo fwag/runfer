@@ -43,6 +43,11 @@ impl Shard {
         self.header.get(name).is_some()
     }
 
+    /// A string from the `__metadata__` section of the header.
+    pub fn metadata(&self, key: &str) -> Option<&str> {
+        self.header["__metadata__"][key].as_str()
+    }
+
     /// The whole tensor.
     pub fn read(&mut self, name: &str) -> Result<Tensor> {
         self.read_part(name, None)
