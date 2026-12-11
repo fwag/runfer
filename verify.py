@@ -155,3 +155,19 @@ for name in ("log_decay", "decay", "beta"):
     # so they are equal at both positions. Compare with the first one.
     report(name, rust, golden(name)[0])
 print("Head 0:", {k: float(rust_gates[k][0]) for k in ("log_decay", "decay", "beta")})
+
+# --- Real prompt "the sky is" (token IDs 1719, 12515, 369) -------------------
+# Oracle only: Rust does not support these tokens yet, so cargo is not called.
+sky = read_safetensors(root / "data/golden_sky_layer0.safetensors")
+expected_shapes = {
+    "mixed": (3, 2048), "query": (3, 2048), "key": (3, 2048), "value": (3, 4096),
+    "query_heads": (3, 16, 128), "key_heads": (3, 16, 128),
+    "log_decay": (3, 32), "decay": (3, 32), "beta": (3, 32),
+}
+for name, shape in expected_shapes.items():
+    assert sky[name].shape == shape, (name, sky[name].shape, shape)
+for name in ("mixed", "beta"):
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        assert not np.allclose(sky[name][i], sky[name][j]), (name, i, j)
+print("sky oracle: shapes ok, the three positions are distinct")
+print("sky beta[:, :3]:", sky["beta"][:, :3].tolist())

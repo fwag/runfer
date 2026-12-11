@@ -6,3 +6,4 @@ numpy
 safetensors
 torch==2.15.0
 transformers==5.27.0
+tiktoken==0.14.0

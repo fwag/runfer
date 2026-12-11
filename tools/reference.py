@@ -1,7 +1,9 @@
 """Oracle: layer 0 activations computed by the official transformers code.
 
 Usage (venv created from tools/requirements.txt):
-    tools/.venv/bin/python tools/reference.py   # writes data/golden_layer0.safetensors
+    tools/.venv/bin/python -I tools/reference.py   # [7, 7] -> data/golden_layer0.safetensors
+    tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 \
+        --out data/golden_sky_layer0.safetensors
 
 The point is NOT to reimplement the math. We instantiate the real layer 0
 modules (Qwen4MoeTextGatedResidual and Qwen4MoeTextGatedDeltaNet), load only
@@ -9,19 +11,36 @@ the extracted weights and intercept the arguments the layer passes to the
 delta-rule kernel. Those values are by definition the reference ones,
 whatever the code computing them says.
 
-Sequence: [7, 7], the two positions of the --two-tokens mode.
+Default sequence: [7, 7], the two positions of the --two-tokens mode.
+Embedding rows: token 7 comes from data/layer0.safetensors, the other tokens
+from data/sky.safetensors (rows selected with tools/extract.py NAME=I,J,K).
 """
+import argparse
 import json
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from transformers.models.qwen4_moe import modeling_qwen4_moe as ref
 from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
 
 ROOT = Path(__file__).resolve().parent.parent
 LAYER = "model.language_model.layers.0."
-SEQUENCE = [7, 7]
+EMBEDDING = "model.language_model.embed_tokens.weight"
+
+
+def embedding_row(token, weights):
+    """Embedding of one token ID, from whichever local extract contains it."""
+    if token == 7:
+        return weights["embedding_id_7"][0]
+    path = ROOT / "data/sky.safetensors"
+    with safe_open(path, "pt") as f:
+        ids = json.loads(f.metadata()["rows:" + EMBEDDING])
+        if token not in ids:
+            raise SystemExit(f"token {token} not available: 7 and {ids} are the only extracted IDs "
+                             "(see tools/extract.py NAME=I,J,K)")
+        return f.get_tensor(EMBEDDING)[ids.index(token)].float()
 
 
 def load_weights():
@@ -44,6 +63,11 @@ def load_module(module, weights, prefix, allowed_missing):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--tokens", default="7,7", help="comma-separated token IDs")
+    parser.add_argument("--out", default="data/golden_layer0.safetensors")
+    args = parser.parse_args()
+    sequence = [int(t) for t in args.tokens.split(",")]
     torch.manual_seed(0)  # weights not loaded stay random but reproducible
     config = Qwen4MoeTextConfig(**json.loads((ROOT / "data/config.json").read_text())["text_config"])
     weights = load_weights()
@@ -55,10 +79,7 @@ def main():
     attn = load_module(ref.Qwen4MoeTextGatedDeltaNet(config, layer_idx=0), weights,
                        LAYER + "linear_attn.", ["in_proj_z.weight", "norm.weight", "out_proj.weight"])
 
-    # The extract only has the row for ID 7: the sequence [7, 7] repeats it.
-    assert set(SEQUENCE) == {7}
-    embedding = weights["embedding_id_7"][0]
-    x = embedding.expand(1, len(SEQUENCE), -1)            # [batch=1, seq=2, 2048]
+    x = torch.stack([embedding_row(t, weights) for t in sequence])[None]  # [batch=1, seq, 2048]
     hyper = x.repeat(1, 1, config.hc_count)               # as in Qwen4MoeTextModel: 4 equal streams
 
     # Intercept the arguments of the delta-rule kernel. forward() looks it up
@@ -94,8 +115,8 @@ def main():
         "beta": captured["beta"][0],                       # [seq, 32]
     }
     golden = {k: v.float().contiguous() for k, v in golden.items()}
-    out = ROOT / "data/golden_layer0.safetensors"
-    save_file(golden, out, metadata={"sequence": json.dumps(SEQUENCE),
+    out = ROOT / args.out
+    save_file(golden, out, metadata={"sequence": json.dumps(sequence),
                                      "source": "transformers qwen4_moe, CPU FP32"})
     for name, value in golden.items():
         print(f"{name:12s} {list(value.shape)}  first: {value.flatten()[:3].tolist()}")

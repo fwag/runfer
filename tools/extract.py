@@ -1,14 +1,23 @@
 """Copy tensors from the official checkpoint into a small safetensors file.
 
 Usage:
-    python tools/extract.py OUTPUT.safetensors TENSOR_NAME [TENSOR_NAME ...]
+    python tools/extract.py OUTPUT.safetensors TENSOR_SPEC [TENSOR_SPEC ...]
+
+TENSOR_SPEC is either NAME (the whole tensor) or NAME=I,J,K (only the slices
+I, J, K along dimension 0, e.g. embedding rows or single MoE experts).
 
 Uses HTTP Range requests to download only the header of each shard involved
 and the bytes of the requested tensors. Bytes are copied without conversion:
 dtype, shape and names stay those of the checkpoint, so Rust and Python read
 exactly the same values as the reference.
+
+With NAME=I,J,K the output tensor keeps the name, has shape [k, *rest] and
+holds the selected slices in the given order. Slice i of a tensor with shape
+[d0, *rest] is contiguous, so one Range request per index is enough. The
+indices are recorded in __metadata__ under the key "rows:NAME" as a JSON list.
 """
 import json
+import math
 import struct
 import sys
 import urllib.request
@@ -36,14 +45,14 @@ def shard_header(shard):
     return json.loads(fetch(shard, 8, 8 + length)), 8 + length
 
 
-def write_safetensors(path, tensors):
+def write_safetensors(path, tensors, extra_metadata=None):
     """tensors: list of (name, dtype, shape, raw bytes)."""
     header, offset = {}, 0
     for name, dtype, shape, data in tensors:
         header[name] = {"dtype": dtype, "shape": shape,
                         "data_offsets": [offset, offset + len(data)]}
         offset += len(data)
-    header["__metadata__"] = {"source": f"{REPO}@{REVISION}"}
+    header["__metadata__"] = {"source": f"{REPO}@{REVISION}", **(extra_metadata or {})}
     encoded = json.dumps(header).encode()
     encoded += b" " * (-len(encoded) % 8)  # the spec requires 8-byte alignment
     with open(path, "wb") as f:
@@ -58,18 +67,33 @@ def main():
         sys.exit(__doc__)
     output, names = sys.argv[1], sys.argv[2:]
     weight_map = json.loads(fetch("model.safetensors.index.json"))["weight_map"]
-    headers, tensors = {}, []
-    for name in names:
+    headers, tensors, metadata = {}, [], {}
+    for spec in names:
+        name, _, rows = spec.partition("=")
         shard = weight_map[name]
         if shard not in headers:
             headers[shard] = shard_header(shard)
         header, data_start = headers[shard]
         meta = header[name]
         start, end = meta["data_offsets"]
-        data = fetch(shard, data_start + start, data_start + end)
-        tensors.append((name, meta["dtype"], meta["shape"], data))
-        print(f"{name}: {meta['dtype']} {meta['shape']} from {shard}", file=sys.stderr)
-    write_safetensors(output, tensors)
+        if not rows:
+            data = fetch(shard, data_start + start, data_start + end)
+            shape = meta["shape"]
+            print(f"{name}: {meta['dtype']} {shape} from {shard}", file=sys.stderr)
+        else:
+            indices = [int(i) for i in rows.split(",")]
+            d0, *rest = meta["shape"]
+            assert all(0 <= i < d0 for i in indices), f"{name}: index out of range [0, {d0})"
+            size = (end - start) // d0  # bytes per slice: prod(rest) * itemsize
+            assert size * d0 == end - start and size % max(math.prod(rest), 1) == 0
+            data = b"".join(fetch(shard, data_start + start + i * size,
+                                  data_start + start + (i + 1) * size) for i in indices)
+            shape = [len(indices), *rest]
+            metadata[f"rows:{name}"] = json.dumps(indices)
+            print(f"{name}: {meta['dtype']} {shape} (indices {indices}) from {shard}",
+                  file=sys.stderr)
+        tensors.append((name, meta["dtype"], shape, data))
+    write_safetensors(output, tensors, metadata)
 
 
 if __name__ == "__main__":

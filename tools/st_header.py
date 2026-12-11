@@ -1,7 +1,7 @@
 """Print the JSON header of a safetensors file, for use with jq.
 
 Usage:
-    python3 tools/inspect.py data/gates.safetensors | jq 'map_values(.shape?)'
+    python3 tools/st_header.py data/gates.safetensors | jq 'map_values(.shape?)'
 
 Format: 8 little-endian bytes with the header length, then the JSON header
 (name -> dtype, shape, data_offsets), then the data. Only the header is read.

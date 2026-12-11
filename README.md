@@ -41,6 +41,25 @@ seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, esclu
 `tools/extract.py` copia tensori interi dalla stessa revisione con richieste HTTP Range:
 `data/gates.safetensors` contiene `in_proj_a`, `in_proj_b`, `A_log`, `dt_bias` del layer 0.
 
+## Prompt reale "the sky is"
+Gli ID del prompt si ottengono con `tools/tokens.py` (tiktoken, nessun token speciale; il file
+`tiktoken.model` della stessa revisione viene scaricato una volta in `tools/.cache/`, escluso da git):
+```sh
+tools/.venv/bin/python -I tools/tokens.py "the sky is"   # ids: [1719, 12515, 369]
+```
+`tools/extract.py` accetta anche `NOME=I,J,K`: scarica solo le fette I, J, K lungo la dimensione 0
+(righe di embedding, singoli esperti MoE) e registra gli indici nei metadati come `rows:NOME`.
+`data/sky.safetensors` contiene le righe 1719, 12515, 369 della tabella degli embedding:
+```sh
+tools/.venv/bin/python -I tools/extract.py data/sky.safetensors \
+    model.language_model.embed_tokens.weight=1719,12515,369
+```
+`data/golden_sky_layer0.safetensors` è l'oracolo del layer 0 per questi tre token (seq = 3):
+```sh
+tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --out data/golden_sky_layer0.safetensors
+```
+`verify.py` ne controlla forme e distinzione tra le posizioni; Rust non supporta ancora questi token.
+
 ## Coefficienti della Gated DeltaNet
 `cargo run --release -- --gates` restituisce `log_decay`, `decay` e `beta`, 32 valori
 ciascuno, uno per testa V. Da non confondere con il gate di `hyper_mix` (prima `first_gate`), che mescola i

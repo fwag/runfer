@@ -1,3 +1,4 @@
 /target/
 /tools/.venv/
 __pycache__/
+/tools/.cache/
