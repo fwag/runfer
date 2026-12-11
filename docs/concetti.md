@@ -143,3 +143,83 @@ S_h ← decay[h] · S_h                          # dimentica
 S_h ← S_h + beta[h] · k ⊗ (v_h − S_hᵀ k)      # scrivi (regola delta)
 out_h = S_hᵀ q                                # leggi
 ```
+
+# Componenti dei layer successivi
+
+Non ancora implementati: servono per arrivare al primo token generato.
+
+## PLE: una grande tabella di "frasi" consultata al layer 1
+
+PLE sta per *Per-Layer Embedding*: un embedding aggiuntivo che entra in un layer
+specifico invece che all'inizio. In Qwen4 c'è un solo PLE, al layer 1
+(`ple_layer_ids: [2]` nella config, contato da 1), e invece dei singoli token
+usa gli **n-gram**: coppie e triple di token consecutivi.
+
+L'embedding normale dice "cosa so del token `sky`". Il PLE dice "cosa so della
+coppia `sky is` e della tripla `the sky is`". È una memoria lessicale: una
+tabella enorme consultata quasi senza calcoli, perché è una lettura per indice.
+
+Per ogni token (`Qwen4MoeTextNGramEmbedding`, `Qwen4MoeTextPLELayer`):
+
+1. **Hash degli n-gram.** Bigramma (token corrente e precedente) e trigramma
+   (corrente e due precedenti) diventano numeri con moltiplicazioni e XOR. Non
+   esiste una riga per ogni coppia possibile (248320² combinazioni): l'hash le
+   comprime in una tabella finita. All'inizio della sequenza i token mancanti
+   valgono `eos_token_id`.
+2. **16 letture.** 8 "teste" per il bigramma e 8 per il trigramma. Ogni testa
+   ha la sua tabella con un numero di righe **primo** e diverso (circa 10
+   milioni): due n-gram che collidono in una testa difficilmente collidono
+   anche nelle altre.
+3. **Concatenazione.** 16 righe × 128 = un vettore da 2048. Le tabelle insieme
+   hanno circa 160 milioni di righe × 128 = **41 GB**: è la parte che porta il
+   checkpoint da 70 a 113 GB.
+4. **Iniezione con gate nei 4 stream.** Dal vettore si ottengono un **valore**
+   `[2048]` (`value_proj`) e **4 chiavi**, una per stream (`key_proj`,
+   `[8192]`). Per ogni stream si confronta la chiave con lo stato attuale dello
+   stream (prodotto scalare normalizzato, radice con segno, sigmoid): una
+   manopola che decide quanto di quel valore lo stream accetta.
+5. **Contesto locale.** Una convoluzione causale con kernel 4 e *dilation* 3
+   (guarda 3, 6 e 9 token indietro) si somma al risultato, che viene aggiunto
+   ai 4 stream prima dell'attenzione del layer 1.
+
+Per "the sky is" servono 3 token × 16 righe = 48 righe da 128 valori, pochi KB,
+anche se la tabella intera pesa 41 GB.
+
+## RoPE parziale: la posizione come rotazione, su una parte della testa
+
+**Il problema.** La full attention confronta ogni query con ogni chiave tramite
+`q · k` e, da sola, non sa in che ordine stanno i token: "sky is the" e "the
+sky is" sembrerebbero uguali. I layer Gated DeltaNet non ne hanno bisogno,
+perché ricorrenza e convoluzione hanno già un ordine. La RoPE serve solo ai
+**10 layer di full attention** (3, 7, 11, …, 39).
+
+**RoPE (Rotary Position Embedding).** Le componenti di q e k si prendono a
+coppie e ogni coppia viene **ruotata** di un angolo proporzionale alla
+posizione:
+
+```
+posizione m, coppia i, frequenza fᵢ:
+[x, y] → [x·cos(m·fᵢ) − y·sin(m·fᵢ),  x·sin(m·fᵢ) + y·cos(m·fᵢ)]
+```
+
+Ruotando q di `m·fᵢ` e k di `n·fᵢ`, il prodotto scalare dipende solo dalla
+**differenza** `m − n`: l'attenzione sente la distanza relativa tra i token.
+Le coppie hanno frequenze diverse: quelle veloci distinguono token vicini,
+quelle lente coprono distanze lunghe. Con `rope_theta = 10 000 000` le più
+lente sono lentissime, per arrivare a un milione di token di contesto.
+
+**Parziale.** `partial_rotary_factor: 0.25` con `head_dim: 256`: si ruotano
+solo le **prime 64 componenti** di ogni testa, le altre 192 restano intatte
+(`q_rope, q_nope = q[..., :64], q[..., 64:]` in `apply_rotary_pos_emb`). Una
+parte della testa confronta posizione e contenuto, il resto **solo il
+contenuto**, a qualunque distanza.
+
+**mRoPE.** `mrope_section: [11, 11, 10]` e `mrope_interleaved`: il modello è
+multimodale e la posizione può avere 3 coordinate (tempo, altezza, larghezza).
+11 + 11 + 10 = 32 coppie = 64 componenti. Per il **solo testo** le tre
+coordinate coincidono con la posizione del token, quindi dovrebbe ridursi a una
+RoPE normale sulle 64 componenti: da verificare sull'oracolo.
+
+**Attenzione a `rotate_half`.** Nel riferimento la componente `i` è accoppiata
+con la `i + 32` (prima metà con seconda metà), **non** con quella adiacente.
+Le due convenzioni danno risultati diversi: è un errore classico.
