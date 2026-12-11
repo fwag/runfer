@@ -11,7 +11,7 @@ frecce: shape dei vettori. In tratteggio le parti delle prossime tappe.
 ```mermaid
 flowchart TD
     tok([token id]) --> emb["WeightSource::embedding"]
-    emb -->|"x [2048]"| fg["first_gate<br/>(HyperConnWeights)"]
+    emb -->|"x [2048]"| fg["hyper_mix<br/>(HyperConnWeights)"]
     fg -->|"mixed [2048]"| pqkv["project(in_proj_qkv)"]
     fg -->|"mixed [2048]"| dg["delta_gates<br/>(GateWeights)"]
     fg -.->|"mixed [2048]"| pz["project(in_proj_z)<br/>tappa 3"]

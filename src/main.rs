@@ -4,7 +4,7 @@ mod safetensors;
 mod weights;
 
 use layer0::{
-    delta_gates, first_gate, normalized_heads, GateWeights, HyperConnWeights, QkvWeights, HEAD_DIM,
+    delta_gates, hyper_mix, normalized_heads, GateWeights, HyperConnWeights, QkvWeights, HEAD_DIM,
     QK_DIM, WIDTH,
 };
 use ops::project;
@@ -41,7 +41,7 @@ fn main() -> Result<()> {
     };
 
     let x = source.embedding(token, WIDTH)?;
-    let mixed = first_gate(&x, &HyperConnWeights::load(&mut source)?);
+    let mixed = hyper_mix(&x, &HyperConnWeights::load(&mut source)?);
 
     if gates {
         let g = delta_gates(&mixed, &GateWeights::load(&mut source)?);

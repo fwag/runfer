@@ -43,7 +43,7 @@ seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, esclu
 
 ## Coefficienti della Gated DeltaNet
 `cargo run --release -- --gates` restituisce `log_decay`, `decay` e `beta`, 32 valori
-ciascuno, uno per testa V. Da non confondere con il gate di `first_gate`, che mescola i
+ciascuno, uno per testa V. Da non confondere con il gate di `hyper_mix` (prima `first_gate`), che mescola i
 quattro stream. Formule del riferimento: `beta = sigmoid(in_proj_b · mixed)` e
 `log_decay = -exp(A_log) · softplus(in_proj_a · mixed + dt_bias)`, `decay = exp(log_decay)`.
 Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --gates ./qwen4 42`
@@ -58,6 +58,7 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --gates .
 - `src/weights.rs`: `WeightSource`, cioè estratti locali o checkpoint con indice.
 - `src/safetensors.rs`: lettore del formato.
 - `docs/pipeline.md`: diagrammi Mermaid del flusso dei dati e dei moduli.
+- `docs/concetti.md`: le operazioni spiegate in modo semplice e il diagramma delle teste.
 
 Per provare il ramo checkpoint senza scaricarlo, `tools/make_test_shards.py DIR` crea un
 finto checkpoint dagli estratti (stessi nomi di file e indice). Le uscite di

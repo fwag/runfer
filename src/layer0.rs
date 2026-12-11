@@ -1,7 +1,7 @@
 //! Layer 0 of Qwen4-35B-A3B, from the embedding to the delta-rule coefficients.
 //!
 //! The three weight groups follow the branches of the computation:
-//!   embedding ─ first_gate (HyperConnWeights) ─► mixed
+//!   embedding ─ hyper_mix (HyperConnWeights) ─► mixed
 //!   mixed ─ project + conv_step (QkvWeights) ─► Q, K, V
 //!   mixed ─ delta_gates (GateWeights) ─► log_decay, decay, beta
 
@@ -89,7 +89,7 @@ impl GateWeights {
 
 /// Reference: Qwen4MoeTextGatedResidual. Combines the four streams into a
 /// single vector `mixed`, the input of the attention block.
-pub fn first_gate(x: &[f32], w: &HyperConnWeights) -> Vec<f32> {
+pub fn hyper_mix(x: &[f32], w: &HyperConnWeights) -> Vec<f32> {
     // At layer zero all four residual streams start from the same embedding.
     let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + RMS_NORM_EPS).sqrt();
     let mut normalized = Vec::with_capacity(w.norm.len());
@@ -150,7 +150,7 @@ pub fn normalized_heads(values: &[f32], scale: f32) -> Vec<Vec<f32>> {
 }
 
 /// Gated DeltaNet coefficients: one per V head and per token. Not to be
-/// confused with first_gate, which mixes the four residual streams.
+/// confused with hyper_mix, which mixes the four residual streams.
 pub struct DeltaGates {
     /// `g` in the reference: logarithm of the decay, always <= 0.
     pub log_decay: Vec<f32>,
