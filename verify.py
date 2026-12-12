@@ -134,6 +134,8 @@ print("Head 0:", {k: rust7[0][k][0] for k in ("log_decay", "decay", "beta")})
 def compare_with_oracle(label, rust, golden_path):
     golden = read_safetensors(golden_path)
     for name, ref in golden.items():
+        if name == "state":
+            continue  # compared by the Rust test: too large for JSON
         tol = 1e-4 if name == "mixed" else 2e-5
         report(f"{label} {name}", [position[name] for position in rust], ref, tol)
 
@@ -146,6 +148,7 @@ expected_shapes = {
     "mixed": (3, 2048), "query": (3, 2048), "key": (3, 2048), "value": (3, 4096),
     "query_heads": (3, 16, 128), "key_heads": (3, 16, 128),
     "log_decay": (3, 32), "decay": (3, 32), "beta": (3, 32),
+    "core_attn_out": (3, 32, 128), "state": (3, 32, 128, 128),
 }
 for name, shape in expected_shapes.items():
     assert sky[name].shape == shape, (name, sky[name].shape, shape)

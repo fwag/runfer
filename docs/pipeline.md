@@ -31,7 +31,8 @@ flowchart TD
     pa -->|"log_decay [32] → exp → decay [32]"| rule
     pb -->|"beta [32]"| rule
 
-    rule["regola delta<br/>stato [32, 128, 128]<br/>tappa 2"]:::future
+    rule["delta_rule_step<br/>(per testa V)"] -->|"core_attn_out [32, 128]"| out([uscita della regola delta])
+    mem[("memoria S<br/>[32, 128, 128]")] <--> rule
     pz:::future
     classDef future stroke-dasharray: 5 5
 ```

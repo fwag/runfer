@@ -3,7 +3,7 @@ mod ops;
 mod safetensors;
 mod weights;
 
-use layer0::{normalized_heads, Layer0, Layer0State, TokenOutputs, HEAD_DIM, WIDTH};
+use layer0::{Layer0, Layer0State, TokenOutputs, HEAD_DIM, WIDTH};
 use serde_json::{json, Map, Value};
 use std::{error::Error, path::Path};
 use weights::WeightSource;
@@ -14,7 +14,7 @@ const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [checkpoint_dir]
   --tokens=A,B,C  the token IDs of the sequence (default: 7)
   checkpoint_dir  read the weights from a full checkpoint instead of data/
   output: a JSON array with one object per position, with the keys
-  mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta";
+  mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta, core_attn_out";
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -54,20 +54,18 @@ impl Options {
 /// The JSON object of one position. The keys are named like the tensors of
 /// the oracle files `data/golden_*.safetensors`.
 fn position_json(out: &TokenOutputs) -> Value {
-    let query_scale = 1.0 / (HEAD_DIM as f32).sqrt();
     let mut map = Map::new();
     map.insert("mixed".into(), json!(out.mixed));
     map.insert("query".into(), json!(out.query));
     map.insert("key".into(), json!(out.key));
     map.insert("value".into(), json!(out.value));
-    map.insert(
-        "query_heads".into(),
-        json!(normalized_heads(&out.query, query_scale)),
-    );
-    map.insert("key_heads".into(), json!(normalized_heads(&out.key, 1.0)));
+    map.insert("query_heads".into(), json!(out.query_heads));
+    map.insert("key_heads".into(), json!(out.key_heads));
     map.insert("log_decay".into(), json!(out.gates.log_decay));
     map.insert("decay".into(), json!(out.gates.decay));
     map.insert("beta".into(), json!(out.gates.beta));
+    let core_attn_out: Vec<&[f32]> = out.core_attn_out.chunks_exact(HEAD_DIM).collect();
+    map.insert("core_attn_out".into(), json!(core_attn_out));
     Value::Object(map)
 }
 

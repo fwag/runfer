@@ -124,25 +124,43 @@ In tabella, per un token del layer 0:
 | K | `[16, 128]` | 16 teste Q/K | `activated[2048..4096]`, L2 norm |
 | V | `[32, 128]` | 32 teste V | `activated[4096..8192]` |
 | `decay`, `beta` | `[32]` | uno per testa V | `delta_gates(mixed)` |
-| stato (tappa 2) | `[32, 128, 128]` | uno per testa V | aggiornato a ogni token |
+| stato | `[32, 128, 128]` | uno per testa V | aggiornato a ogni token |
+| `core_attn_out` | `[32, 128]` | uno per testa V | letto dallo stato aggiornato con q |
 
 La testa V `h` usa la testa Q/K `h / 2` (divisione intera): le teste V 0 e 1
 usano q₀ e k₀, le teste V 2 e 3 usano q₁ e k₁, e così via fino alle teste V 30 e
 31 con q₁₅ e k₁₅.
 
-## Anteprima della tappa 2: il prodotto esterno
+## La regola delta (tappa 2)
 
 `k ⊗ v` costruisce una matrice 128×128 dove la cella `(i, j)` vale `k[i]·v[j]`.
 Sommarla alla memoria significa "associa questa chiave a questo valore".
 Rileggerla con `Sᵀq` significa "dammi il valore associato a chiavi simili a
-q", che è di nuovo un prodotto matrice-vettore. Schema concettuale per la testa
-V `h`, con l'ordine esatto da verificare sul riferimento:
+q", che è di nuovo un prodotto matrice-vettore. Ordine confermato sul
+riferimento (`torch_recurrent_gated_delta_rule`), per ogni token e per la testa
+V `h`, con `S` di forma `[k, v]` (`S[i][j]`), `g = log_decay` e `q`, `k` già
+normalizzate:
 
 ```
-S_h ← decay[h] · S_h                          # dimentica
-S_h ← S_h + beta[h] · k ⊗ (v_h − S_hᵀ k)      # scrivi (regola delta)
-out_h = S_hᵀ q                                # leggi
+S = S · exp(g)                       # dimentica (exp(g) = decay[h])
+kv_mem[j] = Σᵢ S[i][j] · k[i]        # cosa la memoria associa già a k  (Sᵀk)
+delta[j]  = (v[j] − kv_mem[j]) · beta[h]
+S[i][j]  += k[i] · delta[j]          # scrivi la correzione (k ⊗ delta)
+out[j]    = Σᵢ S[i][j] · q[i]        # leggi con la memoria già aggiornata (Sᵀq)
 ```
+
+Si scrive la differenza `v − kv_mem`, non `v`: scrivere due volte la stessa
+coppia `(k, v)` con `beta = 1` e `decay = 1` non raddoppia il valore, perché la
+seconda volta `delta` è zero (c'è un test che lo mostra). La lettura avviene
+dopo la scrittura, quindi `out` vede già il token corrente.
+
+Layout in memoria: `[testa][k][v]`, cioè `[32, 128, 128]` come lo stato del
+riferimento, con `S[i][j]` in `memoria[h·128·128 + i·128 + j]`. La testa V `h`
+usa `q`, `k` della testa Q/K `h / 2` e la propria fetta
+`value[h·128..(h+1)·128]`. L'uscita di tutte le teste, concatenata, è
+`core_attn_out` `[32 × 128]`. Il riferimento reale (senza cache) usa la
+versione a blocchi `torch_chunk_gated_delta_rule`, che dà gli stessi risultati
+della ricorrenza token per token (differenza massima ~1e-8 sui nostri dati).
 
 # Componenti dei layer successivi
 

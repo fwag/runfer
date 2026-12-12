@@ -26,12 +26,16 @@ hanno lo stesso nome dei tensori dei file oracolo `data/golden_*.safetensors`:
 - `query_heads` [16][128], `key_heads` [16][128]: Q e K divise in teste e normalizzate per testa
   (vedi sotto). Il `value` in teste è `value` letto a blocchi di 128 (32 teste).
 - `log_decay`, `decay`, `beta` [32]: i coefficienti della Gated DeltaNet (vedi sotto).
+- `core_attn_out` [32][128]: l'uscita della regola delta, una riga per testa V, letta dalla
+  memoria ricorrente dopo l'aggiornamento di questo token.
 
 Ogni posizione calcola embedding e `hyper_mix`; la storia della convoluzione (`conv_step` tiene
 fino a tre proiezioni precedenti in ordine temporale) è condivisa tra le posizioni.
 `python verify.py` esegue Rust una volta per sequenza (7, 7,7 e 1719,12515,369) e confronta le
 posizioni con NumPy e con l'oracolo. `cargo test` controlla anche lo scorrimento della finestra
-dopo il quarto token. CPU FP32.
+dopo il quarto token e lo stato della memoria ricorrente `[32, 128, 128]` dopo ciascun token di
+"the sky is" contro il tensore `state` dell'oracolo (troppo grande per il JSON, quindi non è
+nell'uscita). CPU FP32.
 
 ### Opzioni della riga di comando
 - `--tokens=A,B,C`: la sequenza di ID. Con gli estratti locali sono disponibili 7 e i tre ID
@@ -50,7 +54,7 @@ cargo run --release -- --tokens=1719,12515,369 ./qwen4 | jq '.[2].beta | length'
 ## Teste per la regola delta
 Le chiavi `query_heads` [16, 128] e `key_heads` [16, 128] contengono Q e K normalizzate per
 testa con x / sqrt(sum(x²) + 1e-6). Q è poi scalata per 1/sqrt(128). Il `value` [4096] si legge
-come 32 teste da 128 (`value` a blocchi di 128). Ogni testa Q/K h servirà le teste V 2h e 2h+1
+come 32 teste da 128 (`value` a blocchi di 128). Ogni testa Q/K h serve le teste V 2h e 2h+1
 nella ricorrenza. Esempio: `cargo run --release -- --tokens=7,7 | jq '.[0].query_heads[0][:3]'`.
 
 ## Oracolo transformers
