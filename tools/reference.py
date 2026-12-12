@@ -86,7 +86,9 @@ def main():
 
     def spy(query, key, value, g, beta, **kwargs):
         captured.update(query=query, key=key, value=value, g=g, beta=beta)
-        return original(query, key, value, g=g, beta=beta, **kwargs)
+        result = original(query, key, value, g=g, beta=beta, **kwargs)
+        captured["core_attn_out"] = result[0]             # [1, seq, 32, 128]
+        return result
 
     ref.torch_chunk_gated_delta_rule = spy
     try:
@@ -100,6 +102,22 @@ def main():
     # The normalized heads are computed inside the kernel: use the reference's
     # own l2norm function and the same 1/sqrt(128) scale.
     q, k = captured["query"][0], captured["key"][0]       # [seq, 16, 128]
+    # State after each token: run the recurrent form one token at a time,
+    # chaining the state. Its outputs must match the chunked kernel's.
+    state, recurrent_out, states = None, [], []
+    for i in range(q.shape[0]):
+        out_i, state = ref.torch_recurrent_gated_delta_rule(
+            captured["query"][:, i:i + 1], captured["key"][:, i:i + 1],
+            captured["value"][:, i:i + 1], captured["g"][:, i:i + 1],
+            captured["beta"][:, i:i + 1], initial_state=state,
+            output_final_state=True, use_qk_l2norm_in_kernel=True)
+        recurrent_out.append(out_i[0, 0])                  # [32, 128]
+        states.append(state[0])                            # [32, 128, 128]
+    recurrent_out = torch.stack(recurrent_out)
+    chunked_out = captured["core_attn_out"][0]             # [seq, 32, 128]
+    print("chunked vs recurrent max abs diff:", (chunked_out - recurrent_out).abs().max().item())
+    torch.testing.assert_close(recurrent_out, chunked_out, rtol=1e-4, atol=1e-4)
+
     golden = {
         "mixed": mixed[0],                                 # [seq, 2048]
         "query": q.flatten(-2),                            # [seq, 2048], after conv+SiLU
@@ -110,6 +128,8 @@ def main():
         "log_decay": captured["g"][0],                     # [seq, 32]  g in the reference
         "decay": captured["g"][0].exp(),                   # [seq, 32]  state multiplier
         "beta": captured["beta"][0],                       # [seq, 32]
+        "core_attn_out": chunked_out,                      # [seq, 32, 128] real forward path
+        "state": torch.stack(states),                      # [seq, 32, 128, 128] [head][k][v]
     }
     golden = {k: v.float().contiguous() for k, v in golden.items()}
     out = ROOT / args.out
