@@ -149,6 +149,7 @@ expected_shapes = {
     "query_heads": (3, 16, 128), "key_heads": (3, 16, 128),
     "log_decay": (3, 32), "decay": (3, 32), "beta": (3, 32),
     "core_attn_out": (3, 32, 128), "state": (3, 32, 128, 128),
+    "z": (3, 4096), "attn_out": (3, 2048), "inject": (3, 4), "streams": (3, 8192),
 }
 for name, shape in expected_shapes.items():
     assert sky[name].shape == shape, (name, sky[name].shape, shape)

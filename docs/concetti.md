@@ -162,6 +162,47 @@ usa `q`, `k` della testa Q/K `h / 2` e la propria fetta
 versione a blocchi `torch_chunk_gated_delta_rule`, che dà gli stessi risultati
 della ricorrenza token per token (differenza massima ~1e-8 sui nostri dati).
 
+## Gate di uscita e reiniezione nei quattro stream (tappa 3)
+
+La regola delta produce `core_attn_out` `[32 × 128]`. Per arrivare agli stream
+che entrano nel blocco MoE servono tre passi.
+
+**1. RMSNormGated: normalizzare e poi aprire un gate.** Dal vettore `mixed` si
+calcola anche `z = in_proj_z · mixed` `[4096]`, letto come 32 teste da 128 come
+`core_attn_out`. Per ogni testa `h`:
+
+```
+n  = core_attn_out_h / sqrt(mean(core_attn_out_h²) + 1e-6)
+g_h = weight · n · sigmoid(z_h)
+```
+
+La normalizzazione dà alla testa lunghezza quadratica media 1 (come nelle altre
+RMSNorm), poi `sigmoid(z)` è una manopola del volume per componente, decisa da
+`z` e quindi dall'ingresso, non dalla regola delta. `weight` è `linear_attn.norm.weight`
+`[128]`, lo stesso per tutte le teste. Attenzione: qui si moltiplica per `weight`,
+**non** per `1 + weight` come in `hc_norm`. Il gate è `sigmoid` perché la config
+ha `output_gate_type: "sigmoid"` (il valore predefinito della classe sarebbe `silu`).
+
+**2. `out_proj`.** Le 32 teste `g_h` si concatenano in un vettore da 4096 e
+`out_proj` `[2048, 4096]` lo riporta alla larghezza del modello:
+`attn_out = out_proj · concat(g)` `[2048]`.
+
+**3. Reiniezione nei quattro stream.** Non c'è un'unica corrente residua: i
+quattro stream restano separati e ognuno riceve una parte diversa dell'uscita.
+Dagli stream normalizzati da `hc_norm` (`[8192]`, gli stessi di `hyper_mix`):
+
+```
+inject[s]     = 2 · sigmoid(block_inject_weight[s] · normalizzati / 4)     s = 0..3
+stream_nuovo[s] = stream[s] + inject[s] · attn_out
+```
+
+Il fattore 2 fa sì che `inject` stia in (0, 2): con logit 0 vale 1 e lo stream
+riceve `attn_out` per intero, con un logit molto negativo quasi nulla. Gli
+stream **non** normalizzati sono quelli che si aggiornano (la normalizzazione
+serve solo a calcolare `mixed` e `inject`). Con i nostri token tre pesi su
+quattro sono minuscoli: `attn_out` entra praticamente solo nel quarto stream.
+I quattro stream aggiornati `[8192]` sono l'ingresso del blocco MoE.
+
 # Componenti dei layer successivi
 
 Non ancora implementati: servono per arrivare al primo token generato.

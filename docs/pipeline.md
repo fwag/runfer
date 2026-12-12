@@ -6,15 +6,16 @@ Diagrammi in Mermaid: si vedono renderizzati su GitHub/GitLab, in VS Code
 ## Flusso dei dati per un token
 
 Rettangoli: funzioni Rust (`src/layer0.rs`, `src/ops.rs`). Etichette sulle
-frecce: shape dei vettori. In tratteggio le parti delle prossime tappe.
+frecce: shape dei vettori. In tratteggio le parti delle prossime tappe (qui: il blocco MoE).
 
 ```mermaid
 flowchart TD
     tok([token id]) --> emb["WeightSource::embedding"]
-    emb -->|"x [2048]"| fg["hyper_mix<br/>(HyperConnWeights)"]
+    emb -->|"x [2048]"| ini["initial_streams<br/>(x ripetuto 4 volte)"]
+    ini -->|"streams [8192]"| fg["hyper_mix<br/>(HyperConnWeights)"]
     fg -->|"mixed [2048]"| pqkv["project(in_proj_qkv)"]
     fg -->|"mixed [2048]"| dg["delta_gates<br/>(GateWeights)"]
-    fg -.->|"mixed [2048]"| pz["project(in_proj_z)<br/>tappa 3"]
+    fg -->|"mixed [2048]"| pz["project(in_proj_z)<br/>(OutputWeights)"]
 
     pqkv -->|"raw [8192]"| conv["conv_step<br/>(conv, history)"]
     hist[("history<br/>3 × raw [8192]")] <-.-> conv
@@ -31,9 +32,16 @@ flowchart TD
     pa -->|"log_decay [32] → exp → decay [32]"| rule
     pb -->|"beta [32]"| rule
 
-    rule["delta_rule_step<br/>(per testa V)"] -->|"core_attn_out [32, 128]"| out([uscita della regola delta])
+    rule["delta_rule_step<br/>(per testa V)"] -->|"core_attn_out [32, 128]"| gn["gated_rms_norm<br/>per testa, weight · norm · sigmoid(z)"]
     mem[("memoria S<br/>[32, 128, 128]")] <--> rule
-    pz:::future
+    pz -->|"z [4096] = 32 × 128"| gn
+    gn -->|"gated [4096]"| op["project(out_proj)"]
+    op -->|"attn_out [2048]"| re["reinject<br/>stream[s] + inject[s] · attn_out"]
+    fg -->|"normalized [8192]"| iw["injection_weights<br/>2 · sigmoid(block_inject · normalized / 4)"]
+    iw -->|"inject [4]"| re
+    ini -->|"streams [8192]"| re
+    re -->|"streams [8192]"| moe([ingresso del blocco MoE])
+    moe:::future
     classDef future stroke-dasharray: 5 5
 ```
 

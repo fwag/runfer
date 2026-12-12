@@ -1,10 +1,16 @@
-//! Layer 0 of Qwen4-35B-A3B, from the embedding to the output of the delta rule.
+//! Layer 0 of Qwen4-35B-A3B, from the embedding to the four residual streams
+//! right before the MoE block.
 //!
-//! The three weight groups follow the branches of the computation:
-//!   embedding ─ hyper_mix (HyperConnWeights) ─► mixed
+//! The weight groups follow the branches of the computation:
+//!   embedding ─ initial_streams ─► 4 streams
+//!   streams ─ hyper_mix (HyperConnWeights) ─► mixed, normalized streams
 //!   mixed ─ project + conv_step (QkvWeights) ─► Q, K, V
 //!   mixed ─ delta_gates (GateWeights) ─► log_decay, decay, beta
 //!   Q, K, V, gates ─ delta_rule_step (memory) ─► core_attn_out
+//!   mixed ─ in_proj_z (OutputWeights) ─► z
+//!   core_attn_out, z ─ gated_rms_norm, out_proj ─► attn_out
+//!   normalized ─ injection_weights ─► inject
+//!   streams, attn_out, inject ─ reinject ─► new streams
 
 use crate::ops::{project, sigmoid, softplus};
 use crate::weights::WeightSource;
@@ -29,9 +35,10 @@ const LINEAR_ATTN: &str = "model.language_model.layers.0.linear_attn.";
 
 /// Weights of the gate that combines the four residual streams (GatedResidual).
 pub struct HyperConnWeights {
-    pub norm: Vec<f32>, // [STREAMS × WIDTH]
-    pub down: Vec<f32>, // [RANK, STREAMS × WIDTH]
-    pub up: Vec<f32>,   // [STREAMS × WIDTH, RANK]
+    pub norm: Vec<f32>,   // [STREAMS × WIDTH]
+    pub down: Vec<f32>,   // [RANK, STREAMS × WIDTH]
+    pub up: Vec<f32>,     // [STREAMS × WIDTH, RANK]
+    pub inject: Vec<f32>, // [STREAMS, STREAMS × WIDTH] block_inject_weight
 }
 
 /// Weights of the Q/K/V branch: projection and per-channel causal convolution.
@@ -48,6 +55,13 @@ pub struct GateWeights {
     pub dt_bias: Vec<f32>, // [V_HEADS]
 }
 
+/// Weights that turn the delta rule output into the attention block output.
+pub struct OutputWeights {
+    pub proj_z: Vec<f32>,   // [V_DIM, WIDTH]
+    pub norm: Vec<f32>,     // [HEAD_DIM], shared by all the heads
+    pub out_proj: Vec<f32>, // [WIDTH, V_DIM]
+}
+
 impl HyperConnWeights {
     pub fn load(src: &mut WeightSource) -> Result<Self> {
         let full = STREAMS * WIDTH;
@@ -58,6 +72,10 @@ impl HyperConnWeights {
                 &[RANK, full],
             )?,
             up: src.tensor(&format!("{HYPER}input_mix_weight_up.weight"), &[full, RANK])?,
+            inject: src.tensor(
+                &format!("{HYPER}block_inject_weight.weight"),
+                &[STREAMS, full],
+            )?,
         })
     }
 }
@@ -78,6 +96,16 @@ impl QkvWeights {
     }
 }
 
+impl OutputWeights {
+    pub fn load(src: &mut WeightSource) -> Result<Self> {
+        Ok(Self {
+            proj_z: src.tensor(&format!("{LINEAR_ATTN}in_proj_z.weight"), &[V_DIM, WIDTH])?,
+            norm: src.tensor(&format!("{LINEAR_ATTN}norm.weight"), &[HEAD_DIM])?,
+            out_proj: src.tensor(&format!("{LINEAR_ATTN}out_proj.weight"), &[WIDTH, V_DIM])?,
+        })
+    }
+}
+
 impl GateWeights {
     pub fn load(src: &mut WeightSource) -> Result<Self> {
         Ok(Self {
@@ -89,14 +117,32 @@ impl GateWeights {
     }
 }
 
+/// The four residual streams at the start of layer 0: the embedding repeated
+/// four times, as Qwen4MoeTextModel does. Returns [STREAMS × WIDTH].
+pub fn initial_streams(x: &[f32]) -> Vec<f32> {
+    x.repeat(STREAMS)
+}
+
+/// Result of `hyper_mix`.
+pub struct HyperMix {
+    pub mixed: Vec<f32>,      // [WIDTH], the input of the attention block
+    pub normalized: Vec<f32>, // [STREAMS × WIDTH], hc_norm of the streams
+}
+
 /// Reference: Qwen4MoeTextGatedResidual. Combines the four streams into a
 /// single vector `mixed`, the input of the attention block.
-pub fn hyper_mix(x: &[f32], w: &HyperConnWeights) -> Vec<f32> {
-    // At layer zero all four residual streams start from the same embedding.
-    let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + RMS_NORM_EPS).sqrt();
-    let mut normalized = Vec::with_capacity(w.norm.len());
-    for weights in w.norm.chunks_exact(x.len()) {
-        normalized.extend(x.iter().zip(weights).map(|(v, w)| (v / rms) * (1.0 + w)));
+pub fn hyper_mix(streams: &[f32], w: &HyperConnWeights) -> HyperMix {
+    assert_eq!(streams.len(), STREAMS * WIDTH);
+    // hc_norm: each stream is divided by its own rms, then scaled by (1 + weight).
+    let mut normalized = Vec::with_capacity(streams.len());
+    for (stream, weights) in streams.chunks_exact(WIDTH).zip(w.norm.chunks_exact(WIDTH)) {
+        let rms = (stream.iter().map(|v| v * v).sum::<f32>() / WIDTH as f32 + RMS_NORM_EPS).sqrt();
+        normalized.extend(
+            stream
+                .iter()
+                .zip(weights)
+                .map(|(v, w)| (v / rms) * (1.0 + w)),
+        );
     }
     let mut low = project(&w.down, &normalized);
     for v in &mut low {
@@ -104,10 +150,10 @@ pub fn hyper_mix(x: &[f32], w: &HyperConnWeights) -> Vec<f32> {
         *v = z * sigmoid(z);
     }
     let scores = project(&w.up, &low);
-    let mut mixed = vec![0.0; x.len()];
+    let mut mixed = vec![0.0; WIDTH];
     for (stream, gate) in normalized
-        .chunks_exact(x.len())
-        .zip(scores.chunks_exact(x.len()))
+        .chunks_exact(WIDTH)
+        .zip(scores.chunks_exact(WIDTH))
     {
         for ((out, v), s) in mixed.iter_mut().zip(stream).zip(gate) {
             *out += v * sigmoid(*s);
@@ -116,7 +162,42 @@ pub fn hyper_mix(x: &[f32], w: &HyperConnWeights) -> Vec<f32> {
     for v in &mut mixed {
         *v /= STREAMS as f32;
     }
-    mixed
+    HyperMix { mixed, normalized }
+}
+
+/// How much of the attention output each stream receives:
+/// inject[s] = 2 · sigmoid(block_inject_weight[s] · normalized / STREAMS), in (0, 2).
+pub fn injection_weights(normalized: &[f32], w: &HyperConnWeights) -> Vec<f32> {
+    project(&w.inject, normalized)
+        .iter()
+        .map(|v| 2.0 * sigmoid(v / STREAMS as f32))
+        .collect()
+}
+
+/// Adds the attention output to every stream, scaled by its own weight:
+/// new[s] = streams[s] + inject[s] · attn_out.
+pub fn reinject(streams: &[f32], attn_out: &[f32], inject: &[f32]) -> Vec<f32> {
+    assert_eq!(streams.len(), inject.len() * attn_out.len());
+    let mut result = Vec::with_capacity(streams.len());
+    for (stream, weight) in streams.chunks_exact(attn_out.len()).zip(inject) {
+        result.extend(stream.iter().zip(attn_out).map(|(s, a)| s + weight * a));
+    }
+    result
+}
+
+/// Reference: Qwen4MoeTextRMSNormGated with the sigmoid gate, for one head.
+///   out = weight * x / sqrt(mean(x²) + eps) * sigmoid(gate)
+/// Note `weight * x`, not `(1 + weight) * x` as in hc_norm.
+pub fn gated_rms_norm(x: &[f32], gate: &[f32], weight: &[f32]) -> Vec<f32> {
+    assert_eq!(x.len(), gate.len());
+    assert_eq!(x.len(), weight.len());
+    let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let scale = 1.0 / (mean_sq + RMS_NORM_EPS).sqrt();
+    x.iter()
+        .zip(gate)
+        .zip(weight)
+        .map(|((x, g), w)| w * (x * scale) * sigmoid(*g))
+        .collect()
 }
 
 /// Per-channel causal convolution followed by SiLU. `history` keeps the last
@@ -250,6 +331,7 @@ pub struct Layer0 {
     pub hyper: HyperConnWeights,
     pub qkv: QkvWeights,
     pub gates: GateWeights,
+    pub output: OutputWeights,
 }
 
 /// What layer 0 remembers between the tokens of one sequence: the
@@ -278,7 +360,7 @@ impl Layer0State {
     }
 }
 
-/// Everything layer 0 computes for one token, up to the delta rule output.
+/// Everything layer 0 computes for one token, up to the streams before the MoE.
 pub struct TokenOutputs {
     pub mixed: Vec<f32>,            // [WIDTH]
     pub query: Vec<f32>,            // [QK_DIM], after conv + SiLU, before the L2 norm
@@ -288,6 +370,10 @@ pub struct TokenOutputs {
     pub key_heads: Vec<Vec<f32>>,   // [16][HEAD_DIM], L2 norm
     pub gates: DeltaGates,
     pub core_attn_out: Vec<f32>, // [V_HEADS × HEAD_DIM], output of the delta rule
+    pub z: Vec<f32>,             // [V_DIM], in_proj_z · mixed, the output gate
+    pub attn_out: Vec<f32>,      // [WIDTH], out_proj of the gated, normalized heads
+    pub inject: Vec<f32>,        // [STREAMS], weight of attn_out in each stream
+    pub streams: Vec<f32>,       // [STREAMS × WIDTH], the updated streams
 }
 
 impl Layer0 {
@@ -296,13 +382,15 @@ impl Layer0 {
             hyper: HyperConnWeights::load(src)?,
             qkv: QkvWeights::load(src)?,
             gates: GateWeights::load(src)?,
+            output: OutputWeights::load(src)?,
         })
     }
 
-    /// Processes one token. `x` is its embedding; `state` carries the
-    /// history of the previous tokens of the same sequence.
-    pub fn step(&self, x: &[f32], state: &mut Layer0State) -> TokenOutputs {
-        let mixed = hyper_mix(x, &self.hyper);
+    /// Processes one token. `streams` are its four residual streams
+    /// (`initial_streams` of the embedding); `state` carries the history of
+    /// the previous tokens of the same sequence.
+    pub fn step(&self, streams: &[f32], state: &mut Layer0State) -> TokenOutputs {
+        let HyperMix { mixed, normalized } = hyper_mix(streams, &self.hyper);
         let raw = project(&self.qkv.projection, &mixed);
         let activated = conv_step(&raw, &self.qkv.conv, &mut state.history);
         let (query, rest) = activated.split_at(QK_DIM);
@@ -312,6 +400,20 @@ impl Layer0 {
         let gates = delta_gates(&mixed, &self.gates);
         let core_attn_out =
             delta_rule_step(&mut state.memory, &query_heads, &key_heads, value, &gates);
+
+        // Output gate: each V head is normalized and multiplied by sigmoid(z).
+        let z = project(&self.output.proj_z, &mixed);
+        let mut gated = Vec::with_capacity(V_DIM);
+        for (head, z_head) in core_attn_out
+            .chunks_exact(HEAD_DIM)
+            .zip(z.chunks_exact(HEAD_DIM))
+        {
+            gated.extend(gated_rms_norm(head, z_head, &self.output.norm));
+        }
+        let attn_out = project(&self.output.out_proj, &gated);
+        let inject = injection_weights(&normalized, &self.hyper);
+        let streams = reinject(streams, &attn_out, &inject);
+
         TokenOutputs {
             query: query.to_vec(),
             key: key.to_vec(),
@@ -321,6 +423,10 @@ impl Layer0 {
             gates,
             core_attn_out,
             mixed,
+            z,
+            attn_out,
+            inject,
+            streams,
         }
     }
 }
@@ -386,13 +492,17 @@ mod tests {
         let mut golden = Shard::open(&path).unwrap();
         let state_ref = golden.read("state").unwrap().data;
         let out_ref = golden.read("core_attn_out").unwrap().data;
+        let z_ref = golden.read("z").unwrap().data;
+        let attn_ref = golden.read("attn_out").unwrap().data;
+        let inject_ref = golden.read("inject").unwrap().data;
+        let streams_ref = golden.read("streams").unwrap().data;
         let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
         let out_len = V_HEADS * HEAD_DIM;
 
         let mut state = Layer0State::default();
         for (i, token) in [1719, 12515, 369].into_iter().enumerate() {
             let x = source.embedding(token, WIDTH).unwrap();
-            let out = layer.step(&x, &mut state);
+            let out = layer.step(&initial_streams(&x), &mut state);
             let state_diff = max_diff(
                 &format!("token {i} state"),
                 state.memory(),
@@ -403,10 +513,49 @@ mod tests {
                 &out.core_attn_out,
                 &out_ref[i * out_len..(i + 1) * out_len],
             );
+            let z_diff = max_diff(
+                &format!("token {i} z"),
+                &out.z,
+                &z_ref[i * V_DIM..][..V_DIM],
+            );
+            let attn_diff = max_diff(
+                &format!("token {i} attn_out"),
+                &out.attn_out,
+                &attn_ref[i * WIDTH..][..WIDTH],
+            );
+            let inject_diff = max_diff(
+                &format!("token {i} inject"),
+                &out.inject,
+                &inject_ref[i * STREAMS..][..STREAMS],
+            );
+            let streams_len = STREAMS * WIDTH;
+            let streams_diff = max_diff(
+                &format!("token {i} streams"),
+                &out.streams,
+                &streams_ref[i * streams_len..][..streams_len],
+            );
             println!(
-                "token {i}: state max abs diff {state_diff:.3e}, core_attn_out {out_diff:.3e}"
+                "token {i}: state {state_diff:.3e}, core_attn_out {out_diff:.3e}, z {z_diff:.3e}, \
+                 attn_out {attn_diff:.3e}, inject {inject_diff:.3e}, streams {streams_diff:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn gated_rms_norm_on_a_hand_checked_example() {
+        // x = [3, 4]: mean(x²) = 12.5, rms = sqrt(12.5 + 1e-6) ≈ 3.5355339.
+        // Normalized: [0.8485281, 1.1313708]. weight = [2, 1] (plain weight · x).
+        // gate = [0, ln 3]: sigmoid = [0.5, 0.75].
+        // out = [2 · 0.8485281 · 0.5, 1 · 1.1313708 · 0.75] = [0.8485281, 0.8485281].
+        let out = gated_rms_norm(&[3.0, 4.0], &[0.0, 3.0_f32.ln()], &[2.0, 1.0]);
+        assert!(close(&out, &[0.8485281, 0.8485281]));
+    }
+
+    #[test]
+    fn reinject_scales_the_attention_output_per_stream() {
+        // Two streams of two components, attn_out = [1, 2], weights [0, 2].
+        let out = reinject(&[10.0, 20.0, 30.0, 40.0], &[1.0, 2.0], &[0.0, 2.0]);
+        assert_eq!(out, [10.0, 20.0, 32.0, 44.0]);
     }
 
     #[test]

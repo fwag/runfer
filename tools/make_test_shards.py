@@ -27,7 +27,10 @@ SHARDS = {
          P + "linear_attn.in_proj_qkv.weight", P + "linear_attn.in_proj_a.weight",
          P + "linear_attn.in_proj_b.weight"],
     33: [P + "attn_hyper_connection.input_mix_weight_up.weight",
-         P + "linear_attn.A_log", P + "linear_attn.dt_bias"],
+         P + "linear_attn.A_log", P + "linear_attn.dt_bias",
+         P + "linear_attn.in_proj_z.weight", P + "linear_attn.norm.weight",
+         P + "linear_attn.out_proj.weight",
+         P + "attn_hyper_connection.block_inject_weight.weight"],
 }
 
 
@@ -37,7 +40,7 @@ def main():
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
     weights = {}
-    for name in ("layer0", "qkv", "gates"):
+    for name in ("layer0", "qkv", "gates", "attn_out"):
         weights |= load_file(ROOT / f"data/{name}.safetensors")
     # Real rows: the IDs listed in the rows: metadata of the embedding extract.
     path = ROOT / "data/embedding.safetensors"

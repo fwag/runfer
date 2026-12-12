@@ -5,7 +5,7 @@ Eseguire nella directory gate:
 cargo run --release
 python verify.py
 ```
-Il programma Rust stampa un array JSON con un oggetto per ogni posizione della sequenza (senza argomenti: il solo token 7). Ogni oggetto contiene sempre tutte le grandezze del layer 0, descritte più sotto. La verifica richiede NumPy.
+Il programma Rust stampa un array JSON con un oggetto per ogni posizione della sequenza (senza argomenti: il solo token 7). Ogni oggetto contiene sempre tutte le grandezze del layer 0 (fino ai quattro stream prima del blocco MoE), descritte più sotto. La verifica richiede NumPy.
 Per leggere un altro ID da un checkpoint completo (la directory deve contenere `model.safetensors.index.json`, che indica lo shard di ogni tensore):
 ```sh
 cargo run --release -- --tokens=42 ./qwen4
@@ -19,7 +19,7 @@ python verify.py
 ```
 L'uscita è sempre un array JSON con un oggetto per posizione, anche per un solo token. Le chiavi
 hanno lo stesso nome dei tensori dei file oracolo `data/golden_*.safetensors`:
-- `mixed` [2048]: l'uscita di `hyper_mix`.
+- `mixed` [2048]: l'uscita di `hyper_mix` (la media pesata dei quattro stream normalizzati).
 - `query` [2048], `key` [2048], `value` [4096]: proiezione QKV, convoluzione causale e SiLU, prima
   della normalizzazione della regola delta. Il file data/qkv.safetensors contiene i due tensori
   BF16 originali dagli shard 31 e 32 della stessa revisione.
@@ -28,8 +28,17 @@ hanno lo stesso nome dei tensori dei file oracolo `data/golden_*.safetensors`:
 - `log_decay`, `decay`, `beta` [32]: i coefficienti della Gated DeltaNet (vedi sotto).
 - `core_attn_out` [32][128]: l'uscita della regola delta, una riga per testa V, letta dalla
   memoria ricorrente dopo l'aggiornamento di questo token.
+- `z` [4096]: `in_proj_z · mixed`, il gate di uscita (32 teste da 128).
+- `attn_out` [2048]: l'uscita del blocco di attenzione: `core_attn_out` normalizzato per testa,
+  moltiplicato per `sigmoid(z)` e proiettato da `out_proj` (vedi `docs/concetti.md`).
+- `inject` [4]: i pesi `2 · sigmoid(block_inject_weight · stream_normalizzati / 4)` con cui
+  `attn_out` rientra in ciascuno dei quattro stream.
+- `streams` [8192]: i quattro stream (4 × 2048, appiattiti) dopo la reiniezione, cioè l'ingresso
+  del blocco MoE. Al layer 0 gli stream di partenza sono l'embedding ripetuto quattro volte.
+  Nota: per questi token tre dei quattro pesi `inject` sono minuscoli (meno di 1e-12), quindi
+  `attn_out` entra di fatto solo nel quarto stream.
 
-Ogni posizione calcola embedding e `hyper_mix`; la storia della convoluzione (`conv_step` tiene
+Ogni posizione parte dall'embedding ripetuto quattro volte (`initial_streams`) e calcola `hyper_mix`; la storia della convoluzione (`conv_step` tiene
 fino a tre proiezioni precedenti in ordine temporale) è condivisa tra le posizioni.
 `python verify.py` esegue Rust una volta per sequenza (7, 7,7 e 1719,12515,369) e confronta le
 posizioni con NumPy e con l'oracolo. `cargo test` controlla anche lo scorrimento della finestra
@@ -58,12 +67,14 @@ come 32 teste da 128 (`value` a blocchi di 128). Ogni testa Q/K h serve le teste
 nella ricorrenza. Esempio: `cargo run --release -- --tokens=7,7 | jq '.[0].query_heads[0][:3]'`.
 
 ## Oracolo transformers
-`tools/reference.py` esegue i moduli ufficiali `qwen4_moe` di transformers sul layer 0
+`tools/reference.py` esegue il vero `Qwen4MoeTextDecoderLayer` di transformers (layer 0, con un MoE
+ridotto a 8 esperti casuali: gira dopo tutti i punti salvati) e cattura i valori intermedi con hook,
 per la sequenza [7, 7] e salva le attivazioni in `data/golden_layer0.safetensors`.
 `verify.py` confronta l'uscita Rust anche con questo file, tensore per tensore (stesso nome della chiave JSON). L'ambiente Python si crea
 seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, escluso da git).
 `tools/extract.py` copia tensori interi dalla stessa revisione con richieste HTTP Range:
 `data/gates.safetensors` contiene `in_proj_a`, `in_proj_b`, `A_log`, `dt_bias` del layer 0.
+`data/attn_out.safetensors` contiene `in_proj_z`, `linear_attn.norm`, `out_proj` e `block_inject_weight` (tutti BF16, shard 33).
 
 ## Prompt reale "the sky is"
 Gli ID del prompt si ottengono con `tools/tokens.py` (tiktoken, nessun token speciale; il file
@@ -96,8 +107,8 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 ## Struttura del codice
 - `src/main.rs`: CLI (`Options`), ciclo per token e output JSON.
 - `src/layer0.rs`: costanti dalla config, pesi raggruppati per ramo (`HyperConnWeights`,
-  `QkvWeights`, `GateWeights`), `Layer0::step` che calcola un token aggiornando
-  `Layer0State`, e le funzioni di calcolo con i loro test.
+  `QkvWeights`, `GateWeights`, `OutputWeights`), `Layer0::step` che calcola un token a partire
+  dai quattro stream aggiornando `Layer0State`, e le funzioni di calcolo con i loro test.
 - `src/ops.rs`: `project`, `sigmoid`, `softplus`.
 - `src/weights.rs`: `WeightSource`, cioè estratti locali o checkpoint con indice.
 - `src/safetensors.rs`: lettore del formato.

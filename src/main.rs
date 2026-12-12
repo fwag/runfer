@@ -3,7 +3,7 @@ mod ops;
 mod safetensors;
 mod weights;
 
-use layer0::{Layer0, Layer0State, TokenOutputs, HEAD_DIM, WIDTH};
+use layer0::{initial_streams, Layer0, Layer0State, TokenOutputs, HEAD_DIM, WIDTH};
 use serde_json::{json, Map, Value};
 use std::{error::Error, path::Path};
 use weights::WeightSource;
@@ -14,7 +14,8 @@ const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [checkpoint_dir]
   --tokens=A,B,C  the token IDs of the sequence (default: 7)
   checkpoint_dir  read the weights from a full checkpoint instead of data/
   output: a JSON array with one object per position, with the keys
-  mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta, core_attn_out";
+  mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta, core_attn_out,
+  z, attn_out, inject, streams";
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -66,6 +67,10 @@ fn position_json(out: &TokenOutputs) -> Value {
     map.insert("beta".into(), json!(out.gates.beta));
     let core_attn_out: Vec<&[f32]> = out.core_attn_out.chunks_exact(HEAD_DIM).collect();
     map.insert("core_attn_out".into(), json!(core_attn_out));
+    map.insert("z".into(), json!(out.z));
+    map.insert("attn_out".into(), json!(out.attn_out));
+    map.insert("inject".into(), json!(out.inject));
+    map.insert("streams".into(), json!(out.streams));
     Value::Object(map)
 }
 
@@ -82,7 +87,7 @@ fn main() -> Result<()> {
     let mut positions = Vec::new();
     for &token in &options.tokens {
         let x = source.embedding(token, WIDTH)?;
-        let out = layer.step(&x, &mut state);
+        let out = layer.step(&initial_streams(&x), &mut state);
         positions.push(position_json(&out));
     }
 
