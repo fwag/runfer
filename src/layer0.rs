@@ -11,8 +11,11 @@
 //!   core_attn_out, z ─ gated_rms_norm, out_proj ─► attn_out
 //!   normalized ─ injection_weights ─► inject
 //!   streams, attn_out, inject ─ reinject ─► new streams
+//!   new streams ─ hyper_mix (mlp_hyper) ─► moe_input, normalized
+//!   moe_input ─ project (RouterWeights) ─ route ─► expert IDs and weights
+//!   normalized ─ injection_weights (mlp_hyper) ─► moe_inject
 
-use crate::ops::{project, sigmoid, softplus};
+use crate::ops::{project, sigmoid, softmax, softplus};
 use crate::weights::WeightSource;
 use crate::Result;
 use std::collections::VecDeque;
@@ -26,11 +29,15 @@ pub const QK_DIM: usize = 16 * HEAD_DIM; // linear_num_key_heads × head_dim
 pub const V_DIM: usize = 32 * HEAD_DIM; // linear_num_value_heads × head_dim
 pub const V_HEADS: usize = 32; // linear_num_value_heads
 pub const CONV_KERNEL: usize = 4; // linear_conv_kernel_dim
+pub const EXPERTS: usize = 256; // num_experts
+pub const TOP_K: usize = 8; // num_experts_per_tok
 const RMS_NORM_EPS: f32 = 1e-6;
 const QK_L2_EPS: f32 = 1e-6;
 const GROUP: usize = 2; // V heads per Q/K head: 32 / 16
 
-const HYPER: &str = "model.language_model.layers.0.attn_hyper_connection.";
+const ATTN_HYPER: &str = "model.language_model.layers.0.attn_hyper_connection.";
+const MLP_HYPER: &str = "model.language_model.layers.0.mlp_hyper_connection.";
+const MLP: &str = "model.language_model.layers.0.mlp.";
 const LINEAR_ATTN: &str = "model.language_model.layers.0.linear_attn.";
 
 /// Weights of the gate that combines the four residual streams (GatedResidual).
@@ -39,6 +46,11 @@ pub struct HyperConnWeights {
     pub down: Vec<f32>,   // [RANK, STREAMS × WIDTH]
     pub up: Vec<f32>,     // [STREAMS × WIDTH, RANK]
     pub inject: Vec<f32>, // [STREAMS, STREAMS × WIDTH] block_inject_weight
+}
+
+/// Weights of the MoE router.
+pub struct RouterWeights {
+    pub gate: Vec<f32>, // [EXPERTS, WIDTH]
 }
 
 /// Weights of the Q/K/V branch: projection and per-channel causal convolution.
@@ -63,19 +75,29 @@ pub struct OutputWeights {
 }
 
 impl HyperConnWeights {
-    pub fn load(src: &mut WeightSource) -> Result<Self> {
+    /// `prefix` selects the gate: `ATTN_HYPER` (before the attention block)
+    /// or `MLP_HYPER` (before the MoE block). The class is the same.
+    pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
         let full = STREAMS * WIDTH;
         Ok(Self {
-            norm: src.tensor(&format!("{HYPER}hc_norm.weight"), &[full])?,
+            norm: src.tensor(&format!("{prefix}hc_norm.weight"), &[full])?,
             down: src.tensor(
-                &format!("{HYPER}input_mix_weight_down.weight"),
+                &format!("{prefix}input_mix_weight_down.weight"),
                 &[RANK, full],
             )?,
-            up: src.tensor(&format!("{HYPER}input_mix_weight_up.weight"), &[full, RANK])?,
+            up: src.tensor(&format!("{prefix}input_mix_weight_up.weight"), &[full, RANK])?,
             inject: src.tensor(
-                &format!("{HYPER}block_inject_weight.weight"),
+                &format!("{prefix}block_inject_weight.weight"),
                 &[STREAMS, full],
             )?,
+        })
+    }
+}
+
+impl RouterWeights {
+    pub fn load(src: &mut WeightSource) -> Result<Self> {
+        Ok(Self {
+            gate: src.tensor(&format!("{MLP}gate.weight"), &[EXPERTS, WIDTH])?,
         })
     }
 }
@@ -326,9 +348,33 @@ pub fn delta_rule_step(
     out
 }
 
+/// The experts chosen for one token and how much each one counts.
+pub struct Routing {
+    pub experts: Vec<usize>, // expert IDs, by descending probability
+    pub weights: Vec<f32>,   // same order, renormalized to sum 1
+}
+
+/// Reference: Qwen4MoeTextTopKRouter, after the logits. Softmax over all the
+/// experts, keep the `k` most probable (ties: lower index first), then divide
+/// by their sum (norm_topk_prob) so that the kept weights sum to 1.
+pub fn route(logits: &[f32], k: usize) -> Routing {
+    let probs = softmax(logits);
+    let mut order: Vec<usize> = (0..probs.len()).collect();
+    // Stable sort: equal probabilities keep the lower index first.
+    order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+    order.truncate(k);
+    let sum: f32 = order.iter().map(|&i| probs[i]).sum();
+    Routing {
+        weights: order.iter().map(|&i| probs[i] / sum).collect(),
+        experts: order,
+    }
+}
+
 /// All the layer 0 weights used so far.
 pub struct Layer0 {
     pub hyper: HyperConnWeights,
+    pub mlp_hyper: HyperConnWeights,
+    pub router: RouterWeights,
     pub qkv: QkvWeights,
     pub gates: GateWeights,
     pub output: OutputWeights,
@@ -374,12 +420,18 @@ pub struct TokenOutputs {
     pub attn_out: Vec<f32>,      // [WIDTH], out_proj of the gated, normalized heads
     pub inject: Vec<f32>,        // [STREAMS], weight of attn_out in each stream
     pub streams: Vec<f32>,       // [STREAMS × WIDTH], the updated streams
+    pub moe_input: Vec<f32>,     // [WIDTH], mlp_hyper_connection output
+    pub moe_inject: Vec<f32>,    // [STREAMS], weight of the MoE output in each stream
+    pub router_logits: Vec<f32>, // [EXPERTS]
+    pub routing: Routing,        // top-8 experts and their renormalized weights
 }
 
 impl Layer0 {
     pub fn load(src: &mut WeightSource) -> Result<Self> {
         Ok(Self {
-            hyper: HyperConnWeights::load(src)?,
+            hyper: HyperConnWeights::load(src, ATTN_HYPER)?,
+            mlp_hyper: HyperConnWeights::load(src, MLP_HYPER)?,
+            router: RouterWeights::load(src)?,
             qkv: QkvWeights::load(src)?,
             gates: GateWeights::load(src)?,
             output: OutputWeights::load(src)?,
@@ -414,6 +466,15 @@ impl Layer0 {
         let inject = injection_weights(&normalized, &self.hyper);
         let streams = reinject(streams, &attn_out, &inject);
 
+        // MoE side: same gate class on the new streams, then the router.
+        let HyperMix {
+            mixed: moe_input,
+            normalized: moe_normalized,
+        } = hyper_mix(&streams, &self.mlp_hyper);
+        let router_logits = project(&self.router.gate, &moe_input);
+        let routing = route(&router_logits, TOP_K);
+        let moe_inject = injection_weights(&moe_normalized, &self.mlp_hyper);
+
         TokenOutputs {
             query: query.to_vec(),
             key: key.to_vec(),
@@ -427,6 +488,10 @@ impl Layer0 {
             attn_out,
             inject,
             streams,
+            moe_input,
+            moe_inject,
+            router_logits,
+            routing,
         }
     }
 }
@@ -470,9 +535,10 @@ mod tests {
         assert!(close(&s, &[1.0, 1.5, 2.0, 1.0]));
     }
 
-    /// Maximum absolute difference; fails if any element is outside
-    /// abs + rel tolerance.
-    fn max_diff(label: &str, actual: &[f32], expected: &[f32]) -> f32 {
+    /// Asserts that every element is within abs + rel tolerance (2e-5 each)
+    /// of the expected value, and returns the maximum absolute difference
+    /// for printing.
+    fn assert_close(label: &str, actual: &[f32], expected: &[f32]) -> f32 {
         assert_eq!(actual.len(), expected.len(), "{label}: length");
         let diffs = actual.iter().zip(expected).map(|(a, e)| (a - e).abs());
         let max = diffs.fold(0.0_f32, f32::max);
@@ -496,6 +562,11 @@ mod tests {
         let attn_ref = golden.read("attn_out").unwrap().data;
         let inject_ref = golden.read("inject").unwrap().data;
         let streams_ref = golden.read("streams").unwrap().data;
+        let moe_input_ref = golden.read("moe_input").unwrap().data;
+        let logits_ref = golden.read("router_logits").unwrap().data;
+        let weights_ref = golden.read("expert_weights").unwrap().data;
+        let moe_inject_ref = golden.read("moe_inject").unwrap().data;
+        let ids_ref = golden.read("expert_ids").unwrap().data;
         let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
         let out_len = V_HEADS * HEAD_DIM;
 
@@ -503,42 +574,85 @@ mod tests {
         for (i, token) in [1719, 12515, 369].into_iter().enumerate() {
             let x = source.embedding(token, WIDTH).unwrap();
             let out = layer.step(&initial_streams(&x), &mut state);
-            let state_diff = max_diff(
+            let state_diff = assert_close(
                 &format!("token {i} state"),
                 state.memory(),
                 &state_ref[i * state_len..(i + 1) * state_len],
             );
-            let out_diff = max_diff(
+            let out_diff = assert_close(
                 &format!("token {i} core_attn_out"),
                 &out.core_attn_out,
                 &out_ref[i * out_len..(i + 1) * out_len],
             );
-            let z_diff = max_diff(
+            let z_diff = assert_close(
                 &format!("token {i} z"),
                 &out.z,
                 &z_ref[i * V_DIM..][..V_DIM],
             );
-            let attn_diff = max_diff(
+            let attn_diff = assert_close(
                 &format!("token {i} attn_out"),
                 &out.attn_out,
                 &attn_ref[i * WIDTH..][..WIDTH],
             );
-            let inject_diff = max_diff(
+            let inject_diff = assert_close(
                 &format!("token {i} inject"),
                 &out.inject,
                 &inject_ref[i * STREAMS..][..STREAMS],
             );
             let streams_len = STREAMS * WIDTH;
-            let streams_diff = max_diff(
+            let streams_diff = assert_close(
                 &format!("token {i} streams"),
                 &out.streams,
                 &streams_ref[i * streams_len..][..streams_len],
+            );
+            let moe_input_diff = assert_close(
+                &format!("token {i} moe_input"),
+                &out.moe_input,
+                &moe_input_ref[i * WIDTH..][..WIDTH],
+            );
+            let logits_diff = assert_close(
+                &format!("token {i} router_logits"),
+                &out.router_logits,
+                &logits_ref[i * EXPERTS..][..EXPERTS],
+            );
+            let weights_diff = assert_close(
+                &format!("token {i} expert_weights"),
+                &out.routing.weights,
+                &weights_ref[i * TOP_K..][..TOP_K],
+            );
+            let moe_inject_diff = assert_close(
+                &format!("token {i} moe_inject"),
+                &out.moe_inject,
+                &moe_inject_ref[i * STREAMS..][..STREAMS],
+            );
+            // The IDs must match exactly (stored as exact small floats).
+            let ids: Vec<f32> = out.routing.experts.iter().map(|&e| e as f32).collect();
+            assert_eq!(ids, ids_ref[i * TOP_K..][..TOP_K], "token {i} expert_ids");
+            println!(
+                "token {i}: moe_input {moe_input_diff:.3e}, router_logits {logits_diff:.3e}, \
+                 expert_weights {weights_diff:.3e}, moe_inject {moe_inject_diff:.3e}"
             );
             println!(
                 "token {i}: state {state_diff:.3e}, core_attn_out {out_diff:.3e}, z {z_diff:.3e}, \
                  attn_out {attn_diff:.3e}, inject {inject_diff:.3e}, streams {streams_diff:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn route_on_hand_checked_examples() {
+        // Logits [0, ln 3, ln 2, ln 3]: exp = [1, 3, 2, 3], sum 9.
+        // Probabilities [1/9, 3/9, 2/9, 3/9]. Top 3 by probability:
+        // experts 1 and 3 tie at 3/9, the lower index (1) goes first, then
+        // expert 2 (2/9). Sum of the kept = 8/9, renormalized: [3/8, 3/8, 2/8].
+        let r = route(&[0.0, 3.0_f32.ln(), 2.0_f32.ln(), 3.0_f32.ln()], 3);
+        assert_eq!(r.experts, [1, 3, 2]);
+        assert!(close(&r.weights, &[0.375, 0.375, 0.25]));
+
+        // Logits [0, ln 2, 0], k = 1: only expert 1 is kept, so its weight is 1.
+        let r = route(&[0.0, 2.0_f32.ln(), 0.0], 1);
+        assert_eq!(r.experts, [1]);
+        assert!(close(&r.weights, &[1.0]));
     }
 
     #[test]

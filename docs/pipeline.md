@@ -6,7 +6,7 @@ Diagrammi in Mermaid: si vedono renderizzati su GitHub/GitLab, in VS Code
 ## Flusso dei dati per un token
 
 Rettangoli: funzioni Rust (`src/layer0.rs`, `src/ops.rs`). Etichette sulle
-frecce: shape dei vettori. In tratteggio le parti delle prossime tappe (qui: il blocco MoE).
+frecce: shape dei vettori. In tratteggio le parti delle prossime tappe (qui: gli esperti del blocco MoE).
 
 ```mermaid
 flowchart TD
@@ -40,8 +40,14 @@ flowchart TD
     fg -->|"normalized [8192]"| iw["injection_weights<br/>2 · sigmoid(block_inject · normalized / 4)"]
     iw -->|"inject [4]"| re
     ini -->|"streams [8192]"| re
-    re -->|"streams [8192]"| moe([ingresso del blocco MoE])
+    re -->|"streams [8192]"| fg2["hyper_mix<br/>(mlp_hyper)"]
+    fg2 -->|"moe_input [2048]"| rp["project(mlp.gate)"]
+    rp -->|"router_logits [256]"| rt["route<br/>softmax, top-8, rinormalizza"]
+    rt -->|"expert_ids [8], expert_weights [8]"| moe([esperti del MoE, tappa 4b])
+    fg2 -->|"normalized [8192]"| iw2["injection_weights<br/>(mlp_hyper)"]
+    iw2 -->|"moe_inject [4]"| out2([reiniezione dell'uscita MoE, tappa 4b])
     moe:::future
+    out2:::future
     classDef future stroke-dasharray: 5 5
 ```
 
@@ -51,7 +57,7 @@ flowchart TD
 flowchart LR
     main["main.rs<br/>CLI e output JSON"] --> layer0
     main --> weights
-    layer0["layer0.rs<br/>pesi per ramo + calcolo"] --> ops["ops.rs<br/>project, sigmoid, softplus"]
+    layer0["layer0.rs<br/>pesi per ramo + calcolo"] --> ops["ops.rs<br/>project, sigmoid, softmax, softplus"]
     layer0 --> weights["weights.rs<br/>WeightSource"]
     weights --> st["safetensors.rs<br/>Shard, Tensor"]
     weights -.->|"Extracts"| data[("data/*.safetensors")]

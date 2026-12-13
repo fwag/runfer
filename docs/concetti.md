@@ -203,6 +203,35 @@ serve solo a calcolare `mixed` e `inject`). Con i nostri token tre pesi su
 quattro sono minuscoli: `attn_out` entra praticamente solo nel quarto stream.
 I quattro stream aggiornati `[8192]` sono l'ingresso del blocco MoE.
 
+## Il router del MoE: softmax, top-k e rinormalizzazione (tappa 4a)
+
+Dopo la reiniezione, `mlp_hyper_connection` (la stessa classe di `hyper_mix`, con pesi propri)
+combina i quattro stream in `moe_input` `[2048]`. Il router decide quali esperti lo elaborano:
+
+```
+logits = mlp.gate · moe_input                  [256], uno per esperto
+p      = softmax(logits)                        p_i = exp(l_i - max) / somma_j exp(l_j - max)
+top-8  = i 8 esperti con p più alta             (a parità, l'indice più basso)
+peso_i = p_i / somma dei p dei top-8            somma 1 (norm_topk_prob, default True)
+```
+
+**Softmax.** Trasforma i logit in probabilità positive che sommano a 1; un logit più alto di
+`ln 3` ≈ 1,1 vale una probabilità tre volte maggiore. Sottrarre il massimo non cambia il risultato
+(si semplifica nel rapporto) ma tiene gli esponenti ≤ 0, così `exp` non va in overflow.
+
+**Top-k e rinormalizzazione.** Si tengono solo 8 esperti su 256. Le loro probabilità, prese dalla
+softmax su tutti i 256, sommano a meno di 1: la rinormalizzazione le divide per la loro somma, così
+l'uscita del MoE è una media pesata degli 8 esperti scelti. Esempio: probabilità tenute [0.3, 0.1]
+diventano [0.75, 0.25].
+
+**Perché gli ID devono coincidere esattamente.** I pesi hanno un errore piccolo e tollerabile, ma la
+*scelta* è discreta: se un errore numerico scambia l'8° e il 9° esperto, si esegue un esperto
+diverso e l'uscita cambia in modo non piccolo. Per questo `expert_ids` si confronta senza tolleranza.
+Quanto è robusta la scelta lo dice il **margine** tra la probabilità dell'8° e quella del 9°: l'oracolo
+lo stampa per ogni token. Sui nostri dati è piccolo (da 4,5e-4 fino a 1,8e-6 per "the sky is"):
+la scelta è vicina a un pareggio, ma l'errore del nostro calcolo (~1e-5 sui logit) è ancora più
+piccolo, quindi gli ID coincidono.
+
 # Componenti dei layer successivi
 
 Non ancora implementati: servono per arrivare al primo token generato.

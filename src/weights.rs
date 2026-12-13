@@ -23,7 +23,7 @@ pub enum WeightSource {
 impl WeightSource {
     pub fn extracts() -> Result<Self> {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let files = ["layer0", "qkv", "gates", "attn_out", "embedding"]
+        let files = ["layer0", "qkv", "gates", "attn_out", "moe_router", "embedding"]
             .iter()
             .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
             .collect::<Result<Vec<_>>>()?;

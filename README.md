@@ -5,7 +5,7 @@ Eseguire nella directory gate:
 cargo run --release
 python verify.py
 ```
-Il programma Rust stampa un array JSON con un oggetto per ogni posizione della sequenza (senza argomenti: il solo token 7). Ogni oggetto contiene sempre tutte le grandezze del layer 0 (fino ai quattro stream prima del blocco MoE), descritte più sotto. La verifica richiede NumPy.
+Il programma Rust stampa un array JSON con un oggetto per ogni posizione della sequenza (senza argomenti: il solo token 7). Ogni oggetto contiene sempre tutte le grandezze del layer 0 (fino ai quattro stream prima del blocco MoE e al router del MoE), descritte più sotto. La verifica richiede NumPy.
 Per leggere un altro ID da un checkpoint completo (la directory deve contenere `model.safetensors.index.json`, che indica lo shard di ogni tensore):
 ```sh
 cargo run --release -- --tokens=42 ./qwen4
@@ -37,6 +37,14 @@ hanno lo stesso nome dei tensori dei file oracolo `data/golden_*.safetensors`:
   del blocco MoE. Al layer 0 gli stream di partenza sono l'embedding ripetuto quattro volte.
   Nota: per questi token tre dei quattro pesi `inject` sono minuscoli (meno di 1e-12), quindi
   `attn_out` entra di fatto solo nel quarto stream.
+- `moe_input` [2048]: l'uscita di `mlp_hyper_connection` (stessa classe `GatedResidual`, pesi propri)
+  applicata ai nuovi stream: l'ingresso del blocco MoE.
+- `moe_inject` [4]: i pesi di reiniezione di `mlp_hyper_connection` (per l'uscita del MoE, tappa 4b).
+- `router_logits` [256]: `mlp.gate · moe_input`, un logit per esperto.
+- `expert_ids` [8]: gli ID dei top-8 esperti per probabilità decrescente (interi; l'oracolo li
+  salva come float32, esatti sotto 2^24). Devono coincidere **esattamente** con l'oracolo.
+- `expert_weights` [8]: le probabilità softmax dei top-8, rinormalizzate a somma 1.
+  Gli esperti veri non sono ancora calcolati (tappa 4b): per ora c'è solo il router.
 
 Ogni posizione parte dall'embedding ripetuto quattro volte (`initial_streams`) e calcola `hyper_mix`; la storia della convoluzione (`conv_step` tiene
 fino a tre proiezioni precedenti in ordine temporale) è condivisa tra le posizioni.
@@ -67,13 +75,18 @@ come 32 teste da 128 (`value` a blocchi di 128). Ogni testa Q/K h serve le teste
 nella ricorrenza. Esempio: `cargo run --release -- --tokens=7,7 | jq '.[0].query_heads[0][:3]'`.
 
 ## Oracolo transformers
-`tools/reference.py` esegue il vero `Qwen4MoeTextDecoderLayer` di transformers (layer 0, con un MoE
-ridotto a 8 esperti casuali: gira dopo tutti i punti salvati) e cattura i valori intermedi con hook,
+`tools/reference.py` esegue il vero `Qwen4MoeTextDecoderLayer` di transformers (layer 0, con router vero a 256 esperti
+e esperti sostituiti da uno stub a zeri: girano dopo tutti i punti salvati) e cattura i valori intermedi con hook,
 per la sequenza [7, 7] e salva le attivazioni in `data/golden_layer0.safetensors`.
 `verify.py` confronta l'uscita Rust anche con questo file, tensore per tensore (stesso nome della chiave JSON). L'ambiente Python si crea
 seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, escluso da git).
 `tools/extract.py` copia tensori interi dalla stessa revisione con richieste HTTP Range:
 `data/gates.safetensors` contiene `in_proj_a`, `in_proj_b`, `A_log`, `dt_bias` del layer 0.
+`data/moe_router.safetensors` contiene i pesi BF16 del router del layer 0: `mlp.gate.weight`
+[256, 2048] (shard 33) e i quattro tensori di `mlp_hyper_connection` (`hc_norm` e
+`input_mix_weight_up` nello shard 31, `input_mix_weight_down` nell'11, `block_inject_weight` nel 33).
+Nell'oracolo il router è quello vero a 256 esperti; gli esperti sono sostituiti da uno stub che
+restituisce zeri (girano dopo tutti i punti salvati).
 `data/attn_out.safetensors` contiene `in_proj_z`, `linear_attn.norm`, `out_proj` e `block_inject_weight` (tutti BF16, shard 33).
 
 ## Prompt reale "the sky is"
@@ -107,9 +120,9 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 ## Struttura del codice
 - `src/main.rs`: CLI (`Options`), ciclo per token e output JSON.
 - `src/layer0.rs`: costanti dalla config, pesi raggruppati per ramo (`HyperConnWeights`,
-  `QkvWeights`, `GateWeights`, `OutputWeights`), `Layer0::step` che calcola un token a partire
+  `QkvWeights`, `GateWeights`, `OutputWeights`, `RouterWeights`), `route` (top-8 del router), `Layer0::step` che calcola un token a partire
   dai quattro stream aggiornando `Layer0State`, e le funzioni di calcolo con i loro test.
-- `src/ops.rs`: `project`, `sigmoid`, `softplus`.
+- `src/ops.rs`: `project`, `sigmoid`, `softmax`, `softplus`.
 - `src/weights.rs`: `WeightSource`, cioè estratti locali o checkpoint con indice.
 - `src/safetensors.rs`: lettore del formato.
 - `docs/pipeline.md`: diagrammi Mermaid del flusso dei dati e dei moduli.

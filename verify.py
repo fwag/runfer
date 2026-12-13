@@ -136,6 +136,13 @@ def compare_with_oracle(label, rust, golden_path):
     for name, ref in golden.items():
         if name == "state":
             continue  # compared by the Rust test: too large for JSON
+        if name == "expert_ids":
+            # Routing decisions: exact match, no tolerance.
+            ids = np.array([position[name] for position in rust], dtype=np.float32)
+            assert ids.shape == ref.shape, (label, name, ids.shape, ref.shape)
+            np.testing.assert_array_equal(ids, ref, err_msg=f"{label} {name}")
+            print(f"{label + ' ' + name:24s} exact")
+            continue
         tol = 1e-4 if name == "mixed" else 2e-5
         report(f"{label} {name}", [position[name] for position in rust], ref, tol)
 
@@ -150,6 +157,8 @@ expected_shapes = {
     "log_decay": (3, 32), "decay": (3, 32), "beta": (3, 32),
     "core_attn_out": (3, 32, 128), "state": (3, 32, 128, 128),
     "z": (3, 4096), "attn_out": (3, 2048), "inject": (3, 4), "streams": (3, 8192),
+    "moe_input": (3, 2048), "moe_inject": (3, 4), "router_logits": (3, 256),
+    "expert_weights": (3, 8), "expert_ids": (3, 8),
 }
 for name, shape in expected_shapes.items():
     assert sky[name].shape == shape, (name, sky[name].shape, shape)
