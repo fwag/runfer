@@ -69,12 +69,18 @@ nell'uscita). CPU FP32.
 - `--tokens=A,B,C`: la sequenza di ID. Con gli estratti locali sono disponibili 7 e i tre ID
   di "the sky is" (1719, 12515, 369); per altri ID serve un checkpoint.
 - Senza `--tokens=` la sequenza è il solo token 7.
+- `--layers=N` (default 1): esegue i primi N layer, uno alla volta (`model::forward`), e stampa
+  l'uscita dell'**ultimo**. Con il default l'uscita è quella del layer 0, invariata. Con `--layers=2`
+  gli oggetti sono quelli del layer 1 (sui suoi stream reali, cioè sull'uscita del layer 0 calcolata da Rust)
+  e contengono anche le chiavi del PLE (vedi sotto). Servono i file di `data/cache/` (vedi "Layer 1 e PLE");
+  i layer a full attention (3, 7, ...) e gli indici >= 40 sono rifiutati con un errore.
 - Argomento posizionale facoltativo `DIR`: legge i pesi da un checkpoint completo invece che
   dagli estratti in `data/`.
 - Le vecchie opzioni `--qkv`, `--heads`, `--gates`, `--two-tokens` e la forma `DIR ID` non
   esistono più: sono un errore.
 
 ```sh
+cargo run --release -- --tokens=1719,12515,369 --layers=2 | jq '.[0].ngram_rows'
 cargo run --release -- --tokens=1719,12515,369 | jq '.[1].decay[0]'
 cargo run --release -- --tokens=1719,12515,369 ./qwen4 | jq '.[2].beta | length'
 ```
@@ -165,6 +171,30 @@ vera `torch.sigmoid` chiamata nel PLE, senza ricalcolo), `ple_out` [3, 8192], `p
 `layer_out` del layer 0 con uno stato ricorrente nuovo e riceve `ple_input_ids` = gli ID dei token
 ([1, seq], int64, come `Qwen4MoeTextModel`).
 
+### Il PLE in Rust (`src/ple.rs`)
+Il layer 1 è implementato: `cargo run --release -- --tokens=1719,12515,369 --layers=2` stampa gli
+oggetti del layer 1, che oltre alle chiavi del layer 0 hanno quelle del PLE con gli stessi nomi del
+file oracolo: `ngram_rows` [16] (interi, le righe globali della tabella), `ple_embedding` [2048],
+`ple_key_proj`, `ple_key` [8192], `ple_value` [2048], `ple_query` [8192], `ple_gate` [4],
+`ple_conv_input`, `ple_conv`, `ple_out`, `ple_streams` [8192]. Al layer 0 queste chiavi non ci sono
+(l'uscita di default è identica a prima, byte per byte).
+- Il PLE gira **prima** dell'attenzione e il suo `ple_out` si somma agli stream: `mixed` del layer 1
+  si calcola da `ple_streams`.
+- La convoluzione dilatata (kernel 4, dilation 3) è la `F.conv1d(padding=(k-1)·d, dilation=d)` troncata
+  alle prime `seq` uscite, come in `causal_conv1d_fn` di transformers: `out[t] = w[3]·x[t] + w[2]·x[t-3]
+  + w[1]·x[t-6] + w[0]·x[t-9]`, con zero prima dell'inizio (la storia tiene gli ultimi 9 `ple_conv_input`).
+- I token precedenti per l'hash sono EOS (248044) prima dell'inizio e **dopo ogni EOS** il contesto
+  riparte (`_shift_right_ignore_eos`).
+- Test: hash, riparto dopo EOS, mappa riga globale -> shard, radice con segno e convoluzione con
+  valori calcolati a mano; poi due test contro l'oracolo (`layer1_isolated_matches_the_oracle`: il layer 1
+  riceve il `layer_out` **oracolo** del layer 0; `layers_0_and_1_end_to_end_match_the_oracle`: layer 0 e 1 in Rust).
+  Entrambi tollerano 2e-5 assoluto + 2e-5 relativo e si **saltano** (con un messaggio) se `data/cache/` manca.
+  `verify.py` esegue anche `--layers=2` e confronta con `golden_sky_layer1` (`ngram_rows` e `expert_ids` esatti)
+  se `data/cache/` esiste, altrimenti stampa che salta il controllo.
+- Il finto checkpoint (`tools/make_test_shards.py`) resta solo per il layer 0: le 128 tabelle n-gram
+  pesano 41 GB. Il percorso `Checkpoint` del PLE (nomi dei tensori shard, riga globale -> shard e riga locale)
+  è coperto dal test unitario della mappa, non da una prova end to end.
+
 ## Coefficienti della Gated DeltaNet
 Le chiavi `log_decay`, `decay` e `beta` hanno 32 valori ciascuna, uno per testa V. Da non confondere con il gate di `hyper_mix` (prima `first_gate`), che mescola i
 quattro stream. Formule del riferimento: `beta = sigmoid(in_proj_b · mixed)` e
@@ -174,10 +204,14 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 `cargo run --release | jq '.[0].decay[0]'` mostra il decadimento della testa 0 del token 7.
 
 ## Struttura del codice
-- `src/main.rs`: CLI (`Options`) e output JSON; chiama `model::forward` con un solo layer (per ora si carica solo il layer 0).
+- `src/main.rs`: CLI (`Options`, con `--tokens` e `--layers`) e output JSON dell'ultimo layer eseguito; chiama `model::forward`.
 - `src/model.rs`: `forward(src, tokens, layers)`, l'esecuzione layer per layer. L'ordine è "layer-major": un layer elabora tutti i token, poi viene scartato e si carica il successivo, così in memoria ci sono i pesi di un solo layer alla volta (la VM ha 7 GB di RAM e i 40 layer in FP32 non ci stanno). Restituisce le uscite per layer e per token.
-- `src/config.rs`: costanti del modello condivise da più moduli (`WIDTH`, `STREAMS`, `RMS_NORM_EPS`, `LAYERS`, `FULL_ATTENTION_INTERVAL`),
+- `src/config.rs`: costanti del modello condivise da più moduli (`WIDTH`, `STREAMS`, `RMS_NORM_EPS`, `LAYERS`, `FULL_ATTENTION_INTERVAL`, e quelle del PLE: `NGRAM_SIZE`, `HEADS_PER_NGRAM`, `EOS_TOKEN`,
+  `PLE_CONV_KERNEL`, `PLE_CONV_DILATION`, `SPLIT_NGRAM_PARTS`, `NGRAM_VOCAB_DIVISOR`, `PLE_LAYER`),
   ciascuna con il nome del `config.json`, e `is_full_attention(indice)`.
+- `src/ple.rs`: blocco PLE: `PleWeights`, `ngram_rows` (hash), `shard_location` (riga globale -> shard e riga locale),
+  `rows_per_shard`, `signed_sqrt` / `signed_sqrt_gate`, `dilated_conv_step`, lo stato `PleState` (due token precedenti e storia
+  della convoluzione), `ple_step` e `PleOutputs`.
 - `src/hyper_connection.rs`: `HyperConnWeights` (con prefisso), `hyper_mix`, `injection_weights`,
   `reinject` e `initial_streams` (i quattro stream esistono solo per le hyper connection).
 - `src/linear_attention.rs`: blocco Gated DeltaNet: `LinearAttentionWeights` (che raggruppa `QkvWeights`, `GateWeights`, `OutputWeights`),
@@ -186,13 +220,13 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 - `src/moe.rs`: blocco MoE: `MoeWeights` (router, esperto condiviso e nomi dei tensori degli esperti), `RouterWeights`, `SharedExpertWeights`, `route` (top-8 del router),
   `gated_mlp`, `routed_experts` (legge dal `WeightSource` gli 8 esperti scelti), `shared_expert`
   e `moe_step`.
-- `src/layer.rs`: `Layer` e `TokenOutputs`; `Layer::load(src, indice)` costruisce il prefisso `model.language_model.layers.{indice}.` e rifiuta i layer non ancora implementati (full attention: 3, 7, ..., 39; PLE: layer 1; indice >= 40); `Layer::step` compone hyper connection, attenzione
-  lineare e MoE per un token; contiene il test contro l'oracolo (prompt "the sky is").
+- `src/layer.rs`: `Layer`, `LayerState` (stato di attenzione lineare e, al layer 1, del PLE) e `TokenOutputs`; `Layer::load(src, indice)` costruisce il prefisso `model.language_model.layers.{indice}.`, carica il PLE al layer 1 e rifiuta i layer non ancora implementati (full attention: 3, 7, ..., 39; indice >= 40); `Layer::step(token, stream, stato, src)` compone PLE (se c'è), hyper connection, attenzione
+  lineare e MoE per un token; contiene i test contro l'oracolo (prompt "the sky is": layer 0, layer 1 isolato e layer 0+1).
 - `src/test_util.rs`: helper condivisi dai test (solo `cfg(test)`).
-- `src/ops.rs`: `project`, `sigmoid`, `silu`, `softmax`, `softplus`.
-- `src/weights.rs`: `WeightSource`, cioè estratti locali o checkpoint con indice; `slice` legge
-  una fetta lungo la dimensione 0 per indice originale (riga di embedding, esperto).
-- `src/safetensors.rs`: lettore del formato.
+- `src/ops.rs`: `project`, `group_rms_norm` (RMSNorm per gruppi con `(1 + w)`, usata da `hyper_mix` e dal PLE), `sigmoid`, `silu`, `softmax`, `softplus`.
+- `src/weights.rs`: `WeightSource`, cioè estratti locali (più i tre file di `data/cache/` se esistono) o checkpoint con indice; `slice` legge
+  una fetta lungo la dimensione 0 per indice originale (riga di embedding, esperto, riga di una tabella n-gram); `tensor_i64` legge i buffer I64 del PLE.
+- `src/safetensors.rs`: lettore del formato; `read_i64` legge i tensori I64 senza passare per f32 (i float li rifiutano).
 - `docs/pipeline.md`: diagrammi Mermaid del flusso dei dati e dei moduli.
 - `docs/concetti.md`: le operazioni spiegate in modo semplice e il diagramma delle teste.
 

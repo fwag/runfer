@@ -8,6 +8,22 @@ pub const RMS_NORM_EPS: f32 = 1e-6;
 pub const LAYERS: usize = 40; // num_hidden_layers
 pub const FULL_ATTENTION_INTERVAL: usize = 4; // full_attention_interval
 
+// PLE (per-layer embeddings), config names in the comments.
+pub const NGRAM_SIZE: usize = 3; // ngram_size
+pub const HEADS_PER_NGRAM: usize = 8; // heads_per_ngram
+pub const EOS_TOKEN: i64 = 248044; // eos_token_id
+pub const PLE_CONV_KERNEL: usize = 4; // ple_conv_kernel_size
+/// The PLE convolution dilation is the n-gram size (`conv_dilation =
+/// config.ngram_size` in Qwen4MoeTextPLELayer): taps t, t-3, t-6, t-9.
+pub const PLE_CONV_DILATION: usize = NGRAM_SIZE;
+pub const SPLIT_NGRAM_PARTS: usize = 128; // split_ngram_parts
+pub const NGRAM_VOCAB_DIVISOR: usize = 512; // make_ngram_vocab_size_divisible_by
+/// The layer (0-based) that has a PLE block. The config lists
+/// `ple_layer_ids: [2]` and the reference decoder layer builds `self.ple` when
+/// `layer_idx + 1 in ple_layer_ids`, so the id is 1-based and the layer is
+/// index 1. PLE runs before the attention hyper connection.
+pub const PLE_LAYER: usize = 1;
+
 /// Whether layer `index` uses full attention (layer_types in the config):
 /// every fourth layer (3, 7, ..., 39); all the others use linear attention.
 pub fn is_full_attention(index: usize) -> bool {

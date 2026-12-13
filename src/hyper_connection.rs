@@ -15,7 +15,7 @@
 //! hyper connections: they are its state, and it is what creates them.
 
 use crate::config::{RMS_NORM_EPS, STREAMS, WIDTH};
-use crate::ops::{project, sigmoid};
+use crate::ops::{group_rms_norm, project, sigmoid};
 use crate::weights::WeightSource;
 use crate::Result;
 
@@ -70,16 +70,7 @@ pub struct HyperMix {
 pub fn hyper_mix(streams: &[f32], w: &HyperConnWeights) -> HyperMix {
     assert_eq!(streams.len(), STREAMS * WIDTH);
     // hc_norm: each stream is divided by its own rms, then scaled by (1 + weight).
-    let mut normalized = Vec::with_capacity(streams.len());
-    for (stream, weights) in streams.chunks_exact(WIDTH).zip(w.norm.chunks_exact(WIDTH)) {
-        let rms = (stream.iter().map(|v| v * v).sum::<f32>() / WIDTH as f32 + RMS_NORM_EPS).sqrt();
-        normalized.extend(
-            stream
-                .iter()
-                .zip(weights)
-                .map(|(v, w)| (v / rms) * (1.0 + w)),
-        );
-    }
+    let normalized = group_rms_norm(streams, &w.norm, WIDTH, RMS_NORM_EPS);
     let mut low = project(&w.down, &normalized);
     for v in &mut low {
         let z = *v / STREAMS as f32;

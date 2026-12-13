@@ -4,6 +4,7 @@
 //!
 //! The weight groups follow the branches of the computation:
 //!   embedding ─ initial_streams ─► 4 streams
+//!   streams ─ ple_step (layer 1 only, see ple.rs) ─► streams + PLE output
 //!   streams ─ hyper_mix (HyperConnWeights) ─► mixed, normalized streams
 //!   mixed ─ linear attention (see linear_attention.rs) ─► attn_out
 //!   normalized ─ injection_weights ─► inject
@@ -13,32 +14,36 @@
 //!   normalized ─ injection_weights (mlp_hyper) ─► moe_inject
 //!   streams, moe_out, moe_inject ─ reinject ─► layer_out
 
-use crate::config::{is_full_attention, LAYERS};
+use crate::config::{is_full_attention, LAYERS, PLE_LAYER};
 use crate::hyper_connection::{hyper_mix, injection_weights, reinject, HyperConnWeights, HyperMix};
 use crate::linear_attention::{
     linear_attention_step, DeltaGates, LinearAttentionState, LinearAttentionWeights,
 };
 use crate::moe::{moe_step, MoeWeights, Routing};
+use crate::ple::{ple_step, PleOutputs, PleState, PleWeights};
 use crate::weights::WeightSource;
 use crate::Result;
 
-/// The layer (0-based) that has a PLE block (per-layer embeddings): the
-/// config lists `ple_layer_ids: [2]` and the reference decoder layer builds
-/// `self.ple` when `layer_idx + 1 in ple_layer_ids`, so the id is 1-based and
-/// the layer is index 1. PLE runs before the attention hyper connection.
-const PLE_LAYER: usize = 1;
-
 /// A linear attention decoder layer with all its weights, except the routed
-/// experts (read on demand).
+/// experts and the n-gram table of the PLE (read on demand).
 pub struct Layer {
+    pub ple: Option<PleWeights>, // only the PLE layer
+
     pub hyper: HyperConnWeights,
     pub mlp_hyper: HyperConnWeights,
     pub attention: LinearAttentionWeights,
     pub moe: MoeWeights,
 }
 
+/// What a layer remembers between the tokens of one sequence.
+pub struct LayerState {
+    pub attention: LinearAttentionState,
+    pub ple: Option<PleState>, // only the PLE layer
+}
+
 /// Everything a layer computes for one token.
 pub struct TokenOutputs {
+    pub ple: Option<PleOutputs>,    // only the PLE layer; runs first
     pub mixed: Vec<f32>,            // [WIDTH]
     pub query: Vec<f32>,            // [QK_DIM], after conv + SiLU, before the L2 norm
     pub key: Vec<f32>,              // [QK_DIM]
@@ -69,19 +74,19 @@ fn check_supported(index: usize) -> Result<()> {
     if is_full_attention(index) {
         return Err(format!("layer {index} is full_attention: not implemented yet").into());
     }
-    if index == PLE_LAYER {
-        return Err(format!("layer {index} has a PLE block: not implemented yet").into());
-    }
     Ok(())
 }
 
 impl Layer {
     /// Loads layer `index` (0-based). Fails, before reading any weight, for
-    /// the layers that are not implemented yet: full attention and PLE.
+    /// the layers that are not implemented yet: full attention.
     pub fn load(src: &mut WeightSource, index: usize) -> Result<Self> {
         check_supported(index)?;
         let prefix = format!("model.language_model.layers.{index}.");
         Ok(Self {
+            ple: (index == PLE_LAYER)
+                .then(|| PleWeights::load(src, &prefix))
+                .transpose()?,
             hyper: HyperConnWeights::load(src, &format!("{prefix}attn_hyper_connection."))?,
             mlp_hyper: HyperConnWeights::load(src, &format!("{prefix}mlp_hyper_connection."))?,
             attention: LinearAttentionWeights::load(src, &prefix)?,
@@ -89,18 +94,36 @@ impl Layer {
         })
     }
 
-    /// Processes one token. `streams` are its four residual streams
-    /// (`initial_streams` of the embedding); `state` carries the history of
+    /// The state of a new sequence.
+    pub fn new_state(&self) -> LayerState {
+        LayerState {
+            attention: LinearAttentionState::default(),
+            ple: self.ple.is_some().then(PleState::default),
+        }
+    }
+
+    /// Processes one token. `token` is its id (the PLE hashes it), `streams`
+    /// are its four residual streams (the output of the previous layer, or
+    /// `initial_streams` of the embedding); `state` carries the history of
     /// the previous tokens of the same sequence. `src` provides the routed
-    /// experts chosen for this token.
+    /// experts chosen for this token and the n-gram rows.
     pub fn step(
         &self,
+        token: usize,
         streams: &[f32],
-        state: &mut LinearAttentionState,
+        state: &mut LayerState,
         src: &mut WeightSource,
     ) -> Result<TokenOutputs> {
+        // PLE first: its output is added to the streams before the attention gate.
+        let ple = match (&self.ple, &mut state.ple) {
+            (Some(weights), Some(ple_state)) => {
+                Some(ple_step(weights, src, token, streams, ple_state)?)
+            }
+            _ => None,
+        };
+        let streams = ple.as_ref().map_or(streams, |p| &p.streams);
         let HyperMix { mixed, normalized } = hyper_mix(streams, &self.hyper);
-        let attention = linear_attention_step(&self.attention, &mixed, state);
+        let attention = linear_attention_step(&self.attention, &mixed, &mut state.attention);
         let inject = injection_weights(&normalized, &self.hyper);
         let streams = reinject(streams, &attention.attn_out, &inject);
 
@@ -114,6 +137,7 @@ impl Layer {
         let layer_out = reinject(&streams, &moe.moe_out, &moe_inject);
 
         Ok(TokenOutputs {
+            ple,
             query: attention.query,
             key: attention.key,
             value: attention.value,
@@ -176,7 +200,6 @@ mod tests {
             message(39),
             "layer 39 is full_attention: not implemented yet"
         );
-        assert_eq!(message(1), "layer 1 has a PLE block: not implemented yet");
         assert!(message(40).contains("layer 40 does not exist"));
     }
 
@@ -205,15 +228,16 @@ mod tests {
         let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
         let out_len = V_HEADS * HEAD_DIM;
 
-        let mut state = LinearAttentionState::default();
+        let mut state = layer.new_state();
         for (i, token) in [1719, 12515, 369].into_iter().enumerate() {
             let x = source.embedding(token, WIDTH).unwrap();
             let out = layer
-                .step(&initial_streams(&x), &mut state, &mut source)
+                .step(token, &initial_streams(&x), &mut state, &mut source)
                 .unwrap();
+            assert!(out.ple.is_none(), "layer 0 has no PLE");
             let state_diff = assert_close(
                 &format!("token {i} state"),
-                state.memory(),
+                state.attention.memory(),
                 &state_ref[i * state_len..(i + 1) * state_len],
             );
             let out_diff = assert_close(
@@ -304,5 +328,168 @@ mod tests {
                  attn_out {attn_diff:.3e}, inject {inject_diff:.3e}, streams {streams_diff:.3e}"
             );
         }
+    }
+
+    // --- Layer 1 (with PLE) against the oracle -------------------------------
+
+    const SKY: [usize; 3] = [1719, 12515, 369];
+
+    /// The layer 1 extracts are not versioned: without them the layer 1
+    /// oracle tests skip instead of failing.
+    fn layer1_cache_available() -> bool {
+        let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/cache");
+        let present = ["layer1", "ngram_layer1", "experts_layer1"]
+            .iter()
+            .all(|name| cache.join(format!("{name}.safetensors")).exists());
+        if !present {
+            println!(
+                "SKIPPED: data/cache/ is missing, run tools/fetch_layer1.sh to enable this test"
+            );
+        }
+        present
+    }
+
+    /// Every key of the golden file with the actual values of one token,
+    /// named like the tensors of data/golden_sky_layer1.safetensors.
+    fn layer_keys(out: &TokenOutputs) -> Vec<(&'static str, Vec<f32>)> {
+        let flat = |heads: &[Vec<f32>]| heads.concat();
+        let mut keys = vec![
+            ("mixed", out.mixed.clone()),
+            ("query", out.query.clone()),
+            ("key", out.key.clone()),
+            ("value", out.value.clone()),
+            ("query_heads", flat(&out.query_heads)),
+            ("key_heads", flat(&out.key_heads)),
+            ("log_decay", out.gates.log_decay.clone()),
+            ("decay", out.gates.decay.clone()),
+            ("beta", out.gates.beta.clone()),
+            ("core_attn_out", out.core_attn_out.clone()),
+            ("z", out.z.clone()),
+            ("attn_out", out.attn_out.clone()),
+            ("inject", out.inject.clone()),
+            ("streams", out.streams.clone()),
+            ("moe_input", out.moe_input.clone()),
+            ("moe_inject", out.moe_inject.clone()),
+            ("router_logits", out.router_logits.clone()),
+            ("expert_weights", out.routing.weights.clone()),
+            ("expert_out", out.expert_out.clone()),
+            ("shared_expert_out", out.shared_expert_out.clone()),
+            ("shared_gate", vec![out.shared_gate]),
+            ("moe_out", out.moe_out.clone()),
+            ("layer_out", out.layer_out.clone()),
+        ];
+        let ple = out.ple.as_ref().expect("layer 1 has a PLE block");
+        keys.extend([
+            ("ple_embedding", ple.embedding.clone()),
+            ("ple_key_proj", ple.key_proj.clone()),
+            ("ple_key", ple.key.clone()),
+            ("ple_value", ple.value.clone()),
+            ("ple_query", ple.query.clone()),
+            ("ple_gate", ple.gate.clone()),
+            ("ple_conv_input", ple.conv_input.clone()),
+            ("ple_conv", ple.conv.clone()),
+            ("ple_out", ple.out.clone()),
+            ("ple_streams", ple.streams.clone()),
+        ]);
+        keys
+    }
+
+    /// Compares every key of the golden layer 1 file with the outputs of the
+    /// three tokens, prints the maximum absolute difference and the magnitude
+    /// (largest |expected|) of each key, and asserts the tolerance `abs` + `rel`
+    /// at the end, so that a failure shows all the numbers. `ngram_rows` and
+    /// `expert_ids` must match exactly.
+    fn compare_with_layer1_golden(label: &str, outputs: &[TokenOutputs], abs: f32, rel: f32) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_layer1.safetensors");
+        let mut golden = Shard::open(&path).unwrap();
+        let mut worst: Vec<(&str, f32, f32, bool)> = Vec::new(); // key, max diff, magnitude, within
+        for (i, out) in outputs.iter().enumerate() {
+            for (name, actual) in layer_keys(out) {
+                let expected = golden.read(name).unwrap().data;
+                let expected = &expected[i * actual.len()..][..actual.len()];
+                let diff = actual.iter().zip(expected).map(|(a, e)| (a - e).abs());
+                let max = diff.clone().fold(0.0_f32, f32::max);
+                let magnitude = expected.iter().fold(0.0_f32, |m, e| m.max(e.abs()));
+                let within = actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, e)| (a - e).abs() <= abs + rel * e.abs());
+                match worst.iter_mut().find(|w| w.0 == name) {
+                    Some(w) => {
+                        w.1 = w.1.max(max);
+                        w.2 = w.2.max(magnitude);
+                        w.3 &= within;
+                    }
+                    None => worst.push((name, max, magnitude, within)),
+                }
+            }
+            // Exact: the hashed rows and the chosen experts.
+            let rows = golden.read_i64("ngram_rows").unwrap().data;
+            let ple = out.ple.as_ref().unwrap();
+            assert_eq!(
+                ple.ngram_rows,
+                rows[i * 16..][..16],
+                "{label} token {i} ngram_rows"
+            );
+            let ids = golden.read("expert_ids").unwrap().data;
+            let ids_actual: Vec<f32> = out.routing.experts.iter().map(|&e| e as f32).collect();
+            assert_eq!(
+                ids_actual,
+                ids[i * TOP_K..][..TOP_K],
+                "{label} token {i} expert_ids"
+            );
+        }
+        println!("{label}: key, max abs diff, magnitude");
+        for (name, max, magnitude, within) in &worst {
+            let flag = if *within { "" } else { "  OUT OF TOLERANCE" };
+            println!("  {name:18} {max:.3e}  {magnitude:.3e}{flag}");
+        }
+        let failed: Vec<&str> = worst.iter().filter(|w| !w.3).map(|w| w.0).collect();
+        assert!(failed.is_empty(), "{label}: out of tolerance: {failed:?}");
+    }
+
+    #[test]
+    fn layer1_isolated_matches_the_oracle() {
+        if !layer1_cache_available() {
+            return;
+        }
+        // The input of layer 1 is the golden output of layer 0, not our own,
+        // so that only layer 1 is under test.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_layer0.safetensors");
+        let layer0_out = Shard::open(&path).unwrap().read("layer_out").unwrap().data;
+        let mut source = WeightSource::extracts().unwrap();
+        let layer = Layer::load(&mut source, 1).unwrap();
+        let mut state = layer.new_state();
+        let state_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_layer1.safetensors");
+        let state_ref = Shard::open(&state_path)
+            .unwrap()
+            .read("state")
+            .unwrap()
+            .data;
+        let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
+        let mut outputs = Vec::new();
+        for (i, token) in SKY.into_iter().enumerate() {
+            let streams = &layer0_out[i * STREAMS * WIDTH..][..STREAMS * WIDTH];
+            outputs.push(layer.step(token, streams, &mut state, &mut source).unwrap());
+            let diff = assert_close(
+                &format!("token {i} state"),
+                state.attention.memory(),
+                &state_ref[i * state_len..][..state_len],
+            );
+            println!("token {i}: state {diff:.3e}");
+        }
+        compare_with_layer1_golden("isolated", &outputs, 2e-5, 2e-5);
+    }
+
+    #[test]
+    fn layers_0_and_1_end_to_end_match_the_oracle() {
+        if !layer1_cache_available() {
+            return;
+        }
+        let mut source = WeightSource::extracts().unwrap();
+        let outputs = crate::model::forward(&mut source, &SKY, 2).unwrap();
+        assert!(outputs[0][0].ple.is_none() && outputs[1][0].ple.is_some());
+        compare_with_layer1_golden("end to end", &outputs[1], 2e-5, 2e-5);
     }
 }

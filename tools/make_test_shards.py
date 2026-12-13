@@ -12,6 +12,11 @@ zero. The two expert tensors have all 256 slices (1.5 GB in BF16): zeros,
 except the extracted experts (data/moe_experts.safetensors) at their original
 index. Use a directory on disk (target/ is gitignored), not a RAM-backed /tmp.
 The output must match the one computed from the extracts.
+
+Layer 0 only. Layer 1 is not built here: its n-gram table (128 shard tensors
+of 1 250 028 x 128, 41 GB in BF16) would not fit, so the Checkpoint path of
+the PLE (shard tensor names, global row -> shard and local row) is covered by
+the unit test of the mapping in src/ple.rs, not end to end.
 """
 import json
 import sys

@@ -15,6 +15,12 @@ pub struct Tensor {
     pub data: Vec<f32>,
 }
 
+/// An I64 tensor (the hash tables of the PLE), with its shape.
+pub struct IntTensor {
+    pub shape: Vec<usize>,
+    pub data: Vec<i64>,
+}
+
 /// An open safetensors file: the header is in memory, the data stays on disk.
 pub struct Shard {
     file: File,
@@ -60,17 +66,38 @@ impl Shard {
         self.read_part(name, Some(index))
     }
 
-    fn read_part(&mut self, name: &str, slice: Option<usize>) -> Result<Tensor> {
+    /// A whole I64 tensor. Float reads (`read`, `read_slice`) refuse I64 and
+    /// this refuses every other dtype: the integers are never converted to f32,
+    /// which would lose the exactness above 2^24.
+    pub fn read_i64(&mut self, name: &str) -> Result<IntTensor> {
+        let entry = self.entry(name)?;
+        if entry.dtype != "I64" {
+            return Err(format!("{name}: dtype {} is not I64", entry.dtype).into());
+        }
+        let bytes = self.read_bytes(name, &entry, 0, entry.size)?;
+        let data = bytes
+            .chunks_exact(8)
+            .map(|p| i64::from_le_bytes(p.try_into().unwrap()))
+            .collect();
+        Ok(IntTensor {
+            shape: entry.shape,
+            data,
+        })
+    }
+
+    /// Shape, dtype and byte range of a tensor, checked against the file size.
+    fn entry(&mut self, name: &str) -> Result<Entry> {
         let t = self
             .header
             .get(name)
             .ok_or_else(|| format!("missing {name}"))?;
-        let mut shape: Vec<usize> = serde_json::from_value(t["shape"].clone())?;
+        let shape: Vec<usize> = serde_json::from_value(t["shape"].clone())?;
         let [start, end]: [u64; 2] = serde_json::from_value(t["data_offsets"].clone())?;
-        let dtype = t["dtype"].as_str().ok_or("missing dtype")?;
-        let item: usize = match dtype {
+        let dtype = t["dtype"].as_str().ok_or("missing dtype")?.to_string();
+        let item: usize = match dtype.as_str() {
             "BF16" => 2,
             "F32" => 4,
+            "I64" => 8,
             _ => return Err(format!("{name}: unsupported {dtype}").into()),
         };
         let size = shape
@@ -82,6 +109,40 @@ impl Shard {
         {
             return Err(format!("{name}: invalid offsets").into());
         }
+        Ok(Entry {
+            shape,
+            dtype,
+            item,
+            start,
+            size,
+        })
+    }
+
+    /// `count` bytes of a tensor starting `offset` bytes after its beginning.
+    fn read_bytes(
+        &mut self,
+        name: &str,
+        entry: &Entry,
+        offset: usize,
+        count: usize,
+    ) -> Result<Vec<u8>> {
+        debug_assert!(offset + count <= entry.size, "{name}");
+        self.file.seek(SeekFrom::Start(
+            self.data_start + entry.start + offset as u64,
+        ))?;
+        let mut bytes = vec![0; count];
+        self.file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_part(&mut self, name: &str, slice: Option<usize>) -> Result<Tensor> {
+        let entry = self.entry(name)?;
+        if entry.dtype == "I64" {
+            return Err(
+                format!("{name}: I64 tensors are read with read_i64, not as floats").into(),
+            );
+        }
+        let mut shape = entry.shape.clone();
         let (offset, count) = if let Some(i) = slice {
             if shape.len() < 2 || i >= shape[0] {
                 return Err(format!("{name}: invalid slice {i} for shape {shape:?}").into());
@@ -89,15 +150,12 @@ impl Shard {
             // A slice along dimension 0 is contiguous: product of the other dims.
             let len: usize = shape[1..].iter().product();
             shape.remove(0);
-            (i * len * item, len * item)
+            (i * len * entry.item, len * entry.item)
         } else {
-            (0, size)
+            (0, entry.size)
         };
-        self.file
-            .seek(SeekFrom::Start(self.data_start + start + offset as u64))?;
-        let mut bytes = vec![0; count];
-        self.file.read_exact(&mut bytes)?;
-        let data = match dtype {
+        let bytes = self.read_bytes(name, &entry, offset, count)?;
+        let data = match entry.dtype.as_str() {
             // BF16 is the upper 16 bits of an FP32: shifting left is enough.
             "BF16" => bytes
                 .chunks_exact(2)
@@ -110,6 +168,15 @@ impl Shard {
         };
         Ok(Tensor { shape, data })
     }
+}
+
+/// Header entry of one tensor.
+struct Entry {
+    shape: Vec<usize>,
+    dtype: String,
+    item: usize, // bytes per element
+    start: u64,  // offset in the data section
+    size: usize, // bytes
 }
 
 #[cfg(test)]
@@ -145,5 +212,34 @@ mod tests {
         assert_eq!(t.shape, [2]);
         assert_eq!(t.data, [5.0, 6.0]);
         assert!(shard.read_slice("a", 2).is_err());
+    }
+
+    #[test]
+    fn read_i64_is_exact_and_float_reads_refuse_it() {
+        // "i": I64 [2, 2] = [1, -1, 2^40 + 1, i64::MAX]; "f": F32 [1] = 1.5.
+        // 2^40 + 1 and i64::MAX are not representable in f32, so a conversion
+        // through float would change them.
+        let header = r#"{"i":{"dtype":"I64","shape":[2,2],"data_offsets":[0,32]},
+            "f":{"dtype":"F32","shape":[1],"data_offsets":[32,36]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        for v in [1_i64, -1, (1 << 40) + 1, i64::MAX] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(1.5_f32.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("read_i64_test_{}.st", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let mut shard = Shard::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let t = shard.read_i64("i").unwrap();
+        assert_eq!(t.shape, [2, 2]);
+        assert_eq!(t.data, [1, -1, (1 << 40) + 1, i64::MAX]);
+        // Each direction refuses the other dtype with a clear message.
+        let message = |r: Result<Tensor>| r.err().unwrap().to_string();
+        assert!(message(shard.read("i")).contains("read_i64"));
+        assert!(message(shard.read_slice("i", 0)).contains("read_i64"));
+        let err = shard.read_i64("f").err().unwrap().to_string();
+        assert!(err.contains("not I64"), "{err}");
     }
 }

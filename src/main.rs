@@ -5,6 +5,7 @@ mod linear_attention;
 mod model;
 mod moe;
 mod ops;
+mod ple;
 mod safetensors;
 #[cfg(test)]
 mod test_util;
@@ -18,18 +19,23 @@ use weights::WeightSource;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [checkpoint_dir]
+const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--layers=N] [checkpoint_dir]
   --tokens=A,B,C  the token IDs of the sequence (default: 7)
+  --layers=N      run the first N layers and print the last one (default: 1)
   checkpoint_dir  read the weights from a full checkpoint instead of data/
-  output: a JSON array with one object per position, with the keys
+  output: a JSON array with one object per position of the last layer, with the keys
   mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta, core_attn_out,
   z, attn_out, inject, streams, moe_input, moe_inject, router_logits, expert_ids, expert_weights,
-  expert_out, shared_expert_out, shared_gate, moe_out, layer_out";
+  expert_out, shared_expert_out, shared_gate, moe_out, layer_out;
+  the PLE layer (layer 1) also has ngram_rows, ple_embedding, ple_key_proj, ple_key, ple_value,
+  ple_query, ple_gate, ple_conv_input, ple_conv, ple_out, ple_streams";
 
 /// What the command line asks for.
 #[derive(Debug)]
 struct Options {
     tokens: Vec<usize>,
+    /// How many layers to run; the output is that of the last one.
+    layers: usize,
     /// Checkpoint directory; `None` means the local extracts.
     dir: Option<String>,
 }
@@ -40,10 +46,16 @@ impl Options {
         let (flags, positional): (Vec<String>, Vec<String>) =
             args.partition(|arg| arg.starts_with("--"));
         let mut tokens = None;
+        let mut layers = 1;
         for flag in &flags {
             if let Some(list) = flag.strip_prefix("--tokens=") {
                 let ids = list.split(',').map(|id| id.parse());
                 tokens = Some(ids.collect::<std::result::Result<Vec<usize>, _>>()?);
+            } else if let Some(count) = flag.strip_prefix("--layers=") {
+                layers = count.parse()?;
+                if layers == 0 {
+                    return Err(format!("--layers must be at least 1\n{USAGE}").into());
+                }
             } else {
                 return Err(format!("unknown flag {flag}\n{USAGE}").into());
             }
@@ -56,6 +68,7 @@ impl Options {
         };
         Ok(Self {
             tokens: tokens.unwrap_or(vec![7]),
+            layers,
             dir,
         })
     }
@@ -90,6 +103,19 @@ fn position_json(out: &TokenOutputs) -> Value {
     map.insert("shared_gate".into(), json!([out.shared_gate]));
     map.insert("moe_out".into(), json!(out.moe_out));
     map.insert("layer_out".into(), json!(out.layer_out));
+    if let Some(ple) = &out.ple {
+        map.insert("ngram_rows".into(), json!(ple.ngram_rows));
+        map.insert("ple_embedding".into(), json!(ple.embedding));
+        map.insert("ple_key_proj".into(), json!(ple.key_proj));
+        map.insert("ple_key".into(), json!(ple.key));
+        map.insert("ple_value".into(), json!(ple.value));
+        map.insert("ple_query".into(), json!(ple.query));
+        map.insert("ple_gate".into(), json!(ple.gate));
+        map.insert("ple_conv_input".into(), json!(ple.conv_input));
+        map.insert("ple_conv".into(), json!(ple.conv));
+        map.insert("ple_out".into(), json!(ple.out));
+        map.insert("ple_streams".into(), json!(ple.streams));
+    }
     Value::Object(map)
 }
 
@@ -99,9 +125,10 @@ fn main() -> Result<()> {
         None => WeightSource::extracts()?,
         Some(dir) => WeightSource::checkpoint(Path::new(dir))?,
     };
-    // Only layer 0 can be loaded for now (see Layer::load).
-    let outputs = model::forward(&mut source, &options.tokens, 1)?;
-    let positions: Vec<Value> = outputs[0].iter().map(position_json).collect();
+    // Layers that cannot be loaded yet are refused by Layer::load.
+    let outputs = model::forward(&mut source, &options.tokens, options.layers)?;
+    let last = outputs.last().expect("--layers is at least 1");
+    let positions: Vec<Value> = last.iter().map(position_json).collect();
 
     println!("{}", Value::Array(positions));
     Ok(())
@@ -119,6 +146,7 @@ mod tests {
     fn parses_tokens_and_positionals() {
         let o = parse(&["--tokens=1719,12515,369"]).unwrap();
         assert_eq!(o.tokens, [1719, 12515, 369]);
+        assert_eq!(o.layers, 1);
         assert!(o.dir.is_none());
         // No arguments: the local extracts with the default token.
         let o = parse(&[]).unwrap();
@@ -129,6 +157,18 @@ mod tests {
         // A checkpoint alone uses the default token.
         let o = parse(&["dir"]).unwrap();
         assert_eq!((o.tokens, o.dir), (vec![7], Some("dir".to_string())));
+    }
+
+    #[test]
+    fn parses_layers() {
+        assert_eq!(parse(&["--layers=2"]).unwrap().layers, 2);
+        let o = parse(&["dir", "--layers=2", "--tokens=1,2"]).unwrap();
+        assert_eq!(
+            (o.layers, o.tokens, o.dir),
+            (2, vec![1, 2], Some("dir".into()))
+        );
+        assert!(parse(&["--layers=0"]).is_err());
+        assert!(parse(&["--layers=x"]).is_err());
     }
 
     #[test]

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 const EMBED_TOKENS: &str = "model.language_model.embed_tokens.weight";
 
 pub enum WeightSource {
-    /// The extracts in data/: a few tensors and some embedding rows.
+    /// The extracts in data/ (and the optional data/cache/): a few tensors and
+    /// some embedding rows.
     Extracts(Vec<Shard>),
     /// A full checkpoint: the index says which shard holds each tensor.
     /// Shards are opened the first time they are needed.
@@ -23,7 +24,7 @@ pub enum WeightSource {
 impl WeightSource {
     pub fn extracts() -> Result<Self> {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let files = [
+        let mut files = [
             "layer0",
             "qkv",
             "gates",
@@ -35,6 +36,14 @@ impl WeightSource {
         .iter()
         .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
         .collect::<Result<Vec<_>>>()?;
+        // The layer 1 extracts are not versioned (see tools/fetch_layer1.sh):
+        // without them layer 0 still works.
+        for name in ["layer1", "ngram_layer1", "experts_layer1"] {
+            let path = data.join("cache").join(format!("{name}.safetensors"));
+            if path.exists() {
+                files.push(Shard::open(&path)?);
+            }
+        }
         Ok(Self::Extracts(files))
     }
 
@@ -80,6 +89,15 @@ impl WeightSource {
     /// Reads a tensor and checks that it has the expected shape.
     pub fn tensor(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let t = self.shard_for(name)?.read(name)?;
+        if t.shape != shape {
+            return Err(format!("{name}: shape {:?}, expected {shape:?}", t.shape).into());
+        }
+        Ok(t.data)
+    }
+
+    /// Reads an I64 tensor (hash tables of the PLE) and checks its shape.
+    pub fn tensor_i64(&mut self, name: &str, shape: &[usize]) -> Result<Vec<i64>> {
+        let t = self.shard_for(name)?.read_i64(name)?;
         if t.shape != shape {
             return Err(format!("{name}: shape {:?}, expected {shape:?}", t.shape).into());
         }

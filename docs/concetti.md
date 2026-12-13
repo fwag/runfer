@@ -269,7 +269,7 @@ tra un token e l'altro (molti si ripetono) è un'ottimizzazione per dopo.
 
 # Componenti dei layer successivi
 
-Non ancora implementati: servono per arrivare al primo token generato.
+Il PLE è implementato (`src/ple.rs`); la RoPE parziale (sotto) non ancora: serve per arrivare al primo token generato.
 
 ## PLE: una grande tabella di "frasi" consultata al layer 1
 

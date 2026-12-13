@@ -14,7 +14,8 @@ def read_metadata(path):
         return json.loads(f.read(size)).get("__metadata__", {})
 
 def read_safetensors(path):
-    """All tensors of a file as FP32 arrays (BF16 converted without loss)."""
+    """All tensors of a file as FP32 arrays (BF16 converted without loss);
+    I64 tensors stay int64."""
     data = path.read_bytes()
     size, = struct.unpack_from("<Q", data)
     tensors = {}
@@ -25,16 +26,20 @@ def read_safetensors(path):
         if meta["dtype"] == "BF16":
             bits = np.frombuffer(data[start:end], "<u2").astype("<u4") << 16
             array = bits.view("<f4")
+        elif meta["dtype"] == "I64":
+            array = np.frombuffer(data[start:end], "<i8")
         else:
             assert meta["dtype"] == "F32"
             array = np.frombuffer(data[start:end], "<f4")
         tensors[name] = array.reshape(meta["shape"])
     return tensors
 
-def run(tokens):
-    """Run the Rust program once on a sequence: a list with one object per position."""
+def run(tokens, layers=1):
+    """Run the Rust program once on a sequence: a list with one object per
+    position of the last layer."""
     out = subprocess.check_output(
-        ["cargo", "run", "--release", "--quiet", "--", f"--tokens={tokens}"], cwd=root
+        ["cargo", "run", "--release", "--quiet", "--", f"--tokens={tokens}", f"--layers={layers}"],
+        cwd=root,
     )
     return json.loads(out)
 
@@ -136,6 +141,13 @@ def compare_with_oracle(label, rust, golden_path):
     for name, ref in golden.items():
         if name == "state":
             continue  # compared by the Rust test: too large for JSON
+        if name == "ngram_rows":
+            # Hashed table rows: exact integers (above 2^24, so not float-safe).
+            rows = np.array([position[name] for position in rust], dtype=np.int64)
+            assert rows.shape == ref.shape, (label, name, rows.shape, ref.shape)
+            np.testing.assert_array_equal(rows, ref, err_msg=f"{label} {name}")
+            print(f"{label + ' ' + name:24s} exact")
+            continue
         if name == "expert_ids":
             # Routing decisions: exact match, no tolerance.
             ids = np.array([position[name] for position in rust], dtype=np.float32)
@@ -172,3 +184,14 @@ print("sky beta[:, :3]:", sky["beta"][:, :3].tolist())
 
 compare_with_oracle("sky", rust_sky, root / "data/golden_sky_layer0.safetensors")
 print("Rust matches the transformers oracle at all 3 positions of 'the sky is'")
+
+# --- Layer 1 (PLE), only if the unversioned extracts are present --------------
+# Layer 1 runs on OUR layer 0 output (--layers=2), so errors accumulate; the
+# tolerance is the same as above.
+if (root / "data/cache/ngram_layer1.safetensors").exists():
+    rust_layer1 = run("1719,12515,369", layers=2)
+    assert len(rust_layer1) == 3
+    compare_with_oracle("layer1", rust_layer1, root / "data/golden_sky_layer1.safetensors")
+    print("Rust matches the transformers oracle for layer 1 (PLE) at all 3 positions")
+else:
+    print("layer 1 skipped: data/cache/ is missing (run tools/fetch_layer1.sh)")

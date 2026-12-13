@@ -3,7 +3,6 @@
 use crate::config::WIDTH;
 use crate::hyper_connection::initial_streams;
 use crate::layer::{Layer, TokenOutputs};
-use crate::linear_attention::LinearAttentionState;
 use crate::weights::WeightSource;
 use crate::Result;
 
@@ -27,11 +26,11 @@ pub fn forward(
     let mut all_outputs = Vec::with_capacity(layers);
     for index in 0..layers {
         let layer = Layer::load(src, index)?;
-        // One state per layer and sequence: the convolution history crosses positions.
-        let mut state = LinearAttentionState::default();
+        // One state per layer and sequence: the convolution histories cross positions.
+        let mut state = layer.new_state();
         let mut outputs = Vec::with_capacity(tokens.len());
-        for stream in &mut streams {
-            let out = layer.step(stream, &mut state, src)?;
+        for (&token, stream) in tokens.iter().zip(&mut streams) {
+            let out = layer.step(token, stream, &mut state, src)?;
             stream.clone_from(&out.layer_out);
             outputs.push(out);
         }
