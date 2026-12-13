@@ -128,6 +128,43 @@ tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --out data/
 ```
 `verify.py` ne controlla forme e distinzione tra le posizioni; Rust calcola tutte e tre le posizioni (`--tokens=1719,12515,369`) e `verify.py` confronta ogni tensore dell'oracolo con la chiave Rust dello stesso nome.
 
+## Layer 1 e PLE (cache non versionata)
+Il layer 1 è ancora `linear_attention`, ma ha in più il blocco PLE (prima dell'attenzione). I suoi pesi
+non stanno in `data/` (la quota LFS di GitHub è 1 GB) ma in `data/cache/`, escluso da git
+(`/data/cache/` in `.gitignore`). Si rigenera con `tools/fetch_layer1.sh` (solo richieste HTTP Range
+tramite `tools/extract.py`, circa 266 MB):
+- `data/cache/layer1.safetensors`: tutti i tensori di `model.language_model.layers.1.` tranne gli esperti
+  e le 128 tabelle n-gram, compresi i buffer I64 `layer_multipliers` [3], `ngram_heads_offsets` [16] e
+  `ngram_heads_vocab_sizes` [16] (`extract.py` copia i byte grezzi, quindi l'I64 resta tale). I
+  moltiplicatori non si possono ricalcolare (`seed: null` nella config): si leggono dal checkpoint.
+- `data/cache/ngram_layer1.safetensors`: le 48 righe n-gram della sequenza (3 token × 16 teste, tutte
+  distinte), ognuna estratta dal suo shard `ple_embedding.ngram_embedding.shard_N.weight` (BF16
+  [1250028, 128]) con `NOME=i,j,k` (indici locali nei metadati `rows:`).
+- `data/cache/experts_layer1.safetensors`: i 21 esperti scelti dal router del layer 1.
+
+La tabella è divisa in 128 shard da 1 250 028 righe, concatenati in ordine numerico (config
+`split_ngram_parts: 128`): la riga globale `r` sta nello shard `r // 1250028`, riga `r % 1250028`.
+L'oracolo non alloca la tabella (82 GB): il vero `Qwen4MoeTextNGramEmbedding.forward` calcola gli
+indici con il proprio hashing e il solo `nn.Embedding` è sostituito da un modulo che li registra e
+restituisce le righe estratte (o si ferma elencando le righe mancanti e le specifiche di `extract.py`).
+```sh
+# 1. quali righe servono (hashing ufficiale, nessuna tabella)
+tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --print-ngram-specs
+# 2. gli esperti mancanti li elenca il rifiuto dell'oracolo; poi
+tools/fetch_layer1.sh
+# 3. layer 0 (stesso file di prima, byte per byte uguale nei tensori) e layer 1 sui suoi stream
+tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --layers 2 \
+    --out data/golden_sky_layer0.safetensors
+```
+`data/golden_sky_layer1.safetensors` ([3, ...]) ha le stesse chiavi del layer 0 e in più: `ngram_rows`
+[3, 16] **int64** (gli indici arrivano a 1,6·10⁸, oltre 2²⁴: in float32 non sarebbero esatti),
+`ple_embedding` [3, 2048], `ple_gate` [3, 4] (sigmoide del gate con radice con segno, catturata dalla
+vera `torch.sigmoid` chiamata nel PLE, senza ricalcolo), `ple_out` [3, 8192], `ple_streams` [3, 8192]
+(stream dopo il PLE) e, per il debug, `ple_key_proj`, `ple_key`, `ple_value`, `ple_query`,
+`ple_conv_input` (uscita di `norm_conv`) e `ple_conv` (convoluzione + SiLU). Il layer 1 parte da
+`layer_out` del layer 0 con uno stato ricorrente nuovo e riceve `ple_input_ids` = gli ID dei token
+([1, seq], int64, come `Qwen4MoeTextModel`).
+
 ## Coefficienti della Gated DeltaNet
 Le chiavi `log_decay`, `decay` e `beta` hanno 32 valori ciascuna, uno per testa V. Da non confondere con il gate di `hyper_mix` (prima `first_gate`), che mescola i
 quattro stream. Formule del riferimento: `beta = sigmoid(in_proj_b · mixed)` e

@@ -285,25 +285,40 @@ tabella enorme consultata quasi senza calcoli, perché è una lettura per indice
 Per ogni token (`Qwen4MoeTextNGramEmbedding`, `Qwen4MoeTextPLELayer`):
 
 1. **Hash degli n-gram.** Bigramma (token corrente e precedente) e trigramma
-   (corrente e due precedenti) diventano numeri con moltiplicazioni e XOR. Non
-   esiste una riga per ogni coppia possibile (248320² combinazioni): l'hash le
-   comprime in una tabella finita. All'inizio della sequenza i token mancanti
+   (corrente e due precedenti) diventano numeri: `id0·m0 XOR id1·m1 (XOR id2·m2)`,
+   poi resto della divisione per la dimensione (prima) di ogni testa. I tre
+   moltiplicatori `m` (`layer_multipliers`, I64 [3]) **non si ricalcolano**: la
+   config ha `seed: null`, quindi vanno letti dal checkpoint
+   (`layers.1.ple.ple_embedding.layer_multipliers`). Non esiste una riga per ogni
+   coppia possibile (248320² combinazioni): l'hash le comprime in una tabella
+   finita. Prima dell'inizio della sequenza (o dopo un `eos`) i token mancanti
    valgono `eos_token_id`.
 2. **16 letture.** 8 "teste" per il bigramma e 8 per il trigramma. Ogni testa
    ha la sua tabella con un numero di righe **primo** e diverso (circa 10
    milioni): due n-gram che collidono in una testa difficilmente collidono
-   anche nelle altre.
+   anche nelle altre. Le tabelle sono una dopo l'altra in un unico indice
+   globale (`ngram_heads_offsets`), quindi l'indice è `offset_testa + hash % primo`.
 3. **Concatenazione.** 16 righe × 128 = un vettore da 2048. Le tabelle insieme
-   hanno circa 160 milioni di righe × 128 = **41 GB**: è la parte che porta il
-   checkpoint da 70 a 113 GB.
+   hanno 160 003 584 righe (160 milioni più il padding a multipli di 512) × 128 =
+   **41 GB** in BF16: è la parte che porta il checkpoint da 70 a 113 GB. Nel
+   checkpoint la tabella è spezzata in **128 tensori**
+   `ngram_embedding.shard_0..127.weight`, ciascuno [1 250 028, 128]; transformers li
+   concatena lungo la dimensione 0 in ordine numerico di shard, quindi la riga
+   globale `r` sta nello shard `r // 1250028`, riga `r % 1250028`.
 4. **Iniezione con gate nei 4 stream.** Dal vettore si ottengono un **valore**
    `[2048]` (`value_proj`) e **4 chiavi**, una per stream (`key_proj`,
-   `[8192]`). Per ogni stream si confronta la chiave con lo stato attuale dello
-   stream (prodotto scalare normalizzato, radice con segno, sigmoid): una
-   manopola che decide quanto di quel valore lo stream accetta.
-5. **Contesto locale.** Una convoluzione causale con kernel 4 e *dilation* 3
-   (guarda 3, 6 e 9 token indietro) si somma al risultato, che viene aggiunto
-   ai 4 stream prima dell'attenzione del layer 1.
+   `[8192]`, poi `norm_key`). Per ogni stream si confronta la chiave con lo stato
+   attuale dello stream (`norm_query` dello stream, prodotto scalare diviso
+   `sqrt(2048)`, radice con segno `sign(g)·sqrt(max(|g|, 1e-6))`, sigmoid): una
+   manopola che decide quanto di quel valore lo stream accetta. Tutte le
+   normalizzazioni (`norm_key`, `norm_query`, `norm_conv`) sono RMSNorm per gruppi
+   di 2048 con peso `(1 + w)`.
+5. **Contesto locale.** Il valore con gate viene normalizzato (`norm_conv`) e passa
+   in una convoluzione depthwise causale con kernel 4 e *dilation* 3 (pesi
+   `conv1d.weight` [8192, 1, 4]) seguita da SiLU: l'uscita al token `t` combina i
+   token `t`, `t−3`, `t−6` e `t−9` (zero prima dell'inizio). Il risultato si
+   somma al valore con gate (non normalizzato) e va aggiunto ai 4 stream prima
+   dell'attenzione del layer 1.
 
 Per "the sky is" servono 3 token × 16 righe = 48 righe da 128 valori, pochi KB,
 anche se la tabella intera pesa 41 GB.
