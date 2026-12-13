@@ -97,14 +97,16 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    main["main.rs<br/>CLI e output JSON"] --> layer
+    main["main.rs<br/>CLI e output JSON"] --> model["model.rs<br/>forward: un layer alla volta"]
     main --> weights
-    main --> hc
-    layer["layer.rs<br/>Layer0: composizione del layer"] --> hc["hyper_connection.rs<br/>hyper_mix, reinject, initial_streams"]
-    layer --> la["linear_attention.rs<br/>Gated DeltaNet + Layer0State"]
+    model --> layer
+    model --> hc
+    layer["layer.rs<br/>Layer: composizione del layer"] --> hc["hyper_connection.rs<br/>hyper_mix, reinject, initial_streams"]
+    layer --> la["linear_attention.rs<br/>Gated DeltaNet + LinearAttentionState"]
     layer --> moe["moe.rs<br/>router, esperti, esperto condiviso"]
-    hc --> cfg["config.rs<br/>WIDTH, STREAMS, RMS_NORM_EPS"]
+    hc --> cfg["config.rs<br/>WIDTH, STREAMS, LAYERS, is_full_attention"]
     la --> cfg
+    layer --> cfg
     moe --> cfg
     hc --> ops["ops.rs<br/>project, sigmoid, silu, softmax, softplus"]
     la --> ops
@@ -113,7 +115,13 @@ flowchart LR
     la --> weights
     moe --> weights["weights.rs<br/>WeightSource"]
     layer --> weights
+    model --> weights
     weights --> st["safetensors.rs<br/>Shard, Tensor"]
     weights -.->|"Extracts"| data[("data/*.safetensors")]
     weights -.->|"Checkpoint"| idx[("model.safetensors.index.json<br/>+ shard")]
 ```
+
+`model::forward` esegue i layer uno alla volta: carica `Layer::load(src, indice)`, fa passare tutti
+i token, poi scarta il layer prima di caricare il successivo. In memoria ci sono quindi i pesi di
+un solo layer (la VM ha 7 GB di RAM, i 40 layer in FP32 non ci stanno); gli esperti restano letti
+su richiesta dal `WeightSource`.

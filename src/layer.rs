@@ -1,5 +1,5 @@
-//! Layer 0 of Qwen4-35B-A3B, from the embedding to the layer output: the
-//! composition of the hyper connections, the linear attention block and the
+//! One decoder layer of Qwen4-35B-A3B, from the input streams to the layer
+//! output: the composition of the hyper connections, the linear attention block and the
 //! MoE block.
 //!
 //! The weight groups follow the branches of the computation:
@@ -13,31 +13,31 @@
 //!   normalized ─ injection_weights (mlp_hyper) ─► moe_inject
 //!   streams, moe_out, moe_inject ─ reinject ─► layer_out
 
+use crate::config::{is_full_attention, LAYERS};
 use crate::hyper_connection::{hyper_mix, injection_weights, reinject, HyperConnWeights, HyperMix};
 use crate::linear_attention::{
-    linear_attention_step, DeltaGates, GateWeights, OutputWeights, QkvWeights,
+    linear_attention_step, DeltaGates, LinearAttentionState, LinearAttentionWeights,
 };
-use crate::moe::{moe_step, RouterWeights, Routing, SharedExpertWeights};
+use crate::moe::{moe_step, MoeWeights, Routing};
 use crate::weights::WeightSource;
 use crate::Result;
 
-pub use crate::linear_attention::Layer0State;
+/// The layer (0-based) that has a PLE block (per-layer embeddings): the
+/// config lists `ple_layer_ids: [2]` and the reference decoder layer builds
+/// `self.ple` when `layer_idx + 1 in ple_layer_ids`, so the id is 1-based and
+/// the layer is index 1. PLE runs before the attention hyper connection.
+const PLE_LAYER: usize = 1;
 
-const ATTN_HYPER: &str = "model.language_model.layers.0.attn_hyper_connection.";
-const MLP_HYPER: &str = "model.language_model.layers.0.mlp_hyper_connection.";
-
-/// All the layer 0 weights, except the routed experts (read on demand).
-pub struct Layer0 {
+/// A linear attention decoder layer with all its weights, except the routed
+/// experts (read on demand).
+pub struct Layer {
     pub hyper: HyperConnWeights,
     pub mlp_hyper: HyperConnWeights,
-    pub router: RouterWeights,
-    pub shared: SharedExpertWeights,
-    pub qkv: QkvWeights,
-    pub gates: GateWeights,
-    pub output: OutputWeights,
+    pub attention: LinearAttentionWeights,
+    pub moe: MoeWeights,
 }
 
-/// Everything layer 0 computes for one token.
+/// Everything a layer computes for one token.
 pub struct TokenOutputs {
     pub mixed: Vec<f32>,            // [WIDTH]
     pub query: Vec<f32>,            // [QK_DIM], after conv + SiLU, before the L2 norm
@@ -62,16 +62,30 @@ pub struct TokenOutputs {
     pub layer_out: Vec<f32>,     // [STREAMS × WIDTH], the streams after the whole layer
 }
 
-impl Layer0 {
-    pub fn load(src: &mut WeightSource) -> Result<Self> {
+fn check_supported(index: usize) -> Result<()> {
+    if index >= LAYERS {
+        return Err(format!("layer {index} does not exist: the model has {LAYERS} layers").into());
+    }
+    if is_full_attention(index) {
+        return Err(format!("layer {index} is full_attention: not implemented yet").into());
+    }
+    if index == PLE_LAYER {
+        return Err(format!("layer {index} has a PLE block: not implemented yet").into());
+    }
+    Ok(())
+}
+
+impl Layer {
+    /// Loads layer `index` (0-based). Fails, before reading any weight, for
+    /// the layers that are not implemented yet: full attention and PLE.
+    pub fn load(src: &mut WeightSource, index: usize) -> Result<Self> {
+        check_supported(index)?;
+        let prefix = format!("model.language_model.layers.{index}.");
         Ok(Self {
-            hyper: HyperConnWeights::load(src, ATTN_HYPER)?,
-            mlp_hyper: HyperConnWeights::load(src, MLP_HYPER)?,
-            router: RouterWeights::load(src)?,
-            shared: SharedExpertWeights::load(src)?,
-            qkv: QkvWeights::load(src)?,
-            gates: GateWeights::load(src)?,
-            output: OutputWeights::load(src)?,
+            hyper: HyperConnWeights::load(src, &format!("{prefix}attn_hyper_connection."))?,
+            mlp_hyper: HyperConnWeights::load(src, &format!("{prefix}mlp_hyper_connection."))?,
+            attention: LinearAttentionWeights::load(src, &prefix)?,
+            moe: MoeWeights::load(src, &prefix)?,
         })
     }
 
@@ -82,11 +96,11 @@ impl Layer0 {
     pub fn step(
         &self,
         streams: &[f32],
-        state: &mut Layer0State,
+        state: &mut LinearAttentionState,
         src: &mut WeightSource,
     ) -> Result<TokenOutputs> {
         let HyperMix { mixed, normalized } = hyper_mix(streams, &self.hyper);
-        let attention = linear_attention_step(&self.qkv, &self.gates, &self.output, &mixed, state);
+        let attention = linear_attention_step(&self.attention, &mixed, state);
         let inject = injection_weights(&normalized, &self.hyper);
         let streams = reinject(streams, &attention.attn_out, &inject);
 
@@ -96,7 +110,7 @@ impl Layer0 {
             normalized: moe_normalized,
         } = hyper_mix(&streams, &self.mlp_hyper);
         let moe_inject = injection_weights(&moe_normalized, &self.mlp_hyper);
-        let moe = moe_step(&self.router, &self.shared, src, &moe_input)?;
+        let moe = moe_step(&self.moe, src, &moe_input)?;
         let layer_out = reinject(&streams, &moe.moe_out, &moe_inject);
 
         Ok(TokenOutputs {
@@ -151,9 +165,25 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_layers_are_refused_before_loading_any_weight() {
+        // The check comes before any tensor is read: these layers have no
+        // weights in the extracts, so a failure other than the expected
+        // message would show up here.
+        let mut source = WeightSource::extracts().unwrap();
+        let mut message = |index| Layer::load(&mut source, index).err().unwrap().to_string();
+        assert_eq!(message(3), "layer 3 is full_attention: not implemented yet");
+        assert_eq!(
+            message(39),
+            "layer 39 is full_attention: not implemented yet"
+        );
+        assert_eq!(message(1), "layer 1 has a PLE block: not implemented yet");
+        assert!(message(40).contains("layer 40 does not exist"));
+    }
+
+    #[test]
     fn memory_and_output_match_the_oracle_on_the_sky_prompt() {
         let mut source = WeightSource::extracts().unwrap();
-        let layer = Layer0::load(&mut source).unwrap();
+        let layer = Layer::load(&mut source, 0).unwrap();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_layer0.safetensors");
         let mut golden = Shard::open(&path).unwrap();
         let state_ref = golden.read("state").unwrap().data;
@@ -175,7 +205,7 @@ mod tests {
         let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
         let out_len = V_HEADS * HEAD_DIM;
 
-        let mut state = Layer0State::default();
+        let mut state = LinearAttentionState::default();
         for (i, token) in [1719, 12515, 369].into_iter().enumerate() {
             let x = source.embedding(token, WIDTH).unwrap();
             let out = layer

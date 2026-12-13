@@ -1,4 +1,4 @@
-//! Linear attention block (Gated DeltaNet) of layer 0.
+//! Linear attention block (Gated DeltaNet) of a decoder layer.
 //!
 //! Reference: Qwen4MoeTextGatedDeltaNet (torch_recurrent_gated_delta_rule for
 //! the delta rule, Qwen4MoeTextRMSNormGated for the output norm).
@@ -9,7 +9,7 @@
 //!   mixed ─ in_proj_z (OutputWeights) ─► z
 //!   core_attn_out, z ─ gated_rms_norm, out_proj ─► attn_out
 //!
-//! `Layer0State` (convolution history and delta rule memory) lives here: it
+//! `LinearAttentionState` (convolution history and delta rule memory) lives here: it
 //! is the recurrent state of this block.
 
 use crate::config::{RMS_NORM_EPS, WIDTH};
@@ -25,8 +25,6 @@ pub(crate) const V_HEADS: usize = 32; // linear_num_value_heads
 const CONV_KERNEL: usize = 4; // linear_conv_kernel_dim
 const QK_L2_EPS: f32 = 1e-6;
 const GROUP: usize = 2; // V heads per Q/K head: 32 / 16
-
-const LINEAR_ATTN: &str = "model.language_model.layers.0.linear_attn.";
 
 /// Weights of the Q/K/V branch: projection and per-channel causal convolution.
 pub struct QkvWeights {
@@ -49,16 +47,32 @@ pub struct OutputWeights {
     pub out_proj: Vec<f32>, // [WIDTH, V_DIM]
 }
 
+/// All the weights of one linear attention block.
+pub struct LinearAttentionWeights {
+    pub qkv: QkvWeights,
+    pub gates: GateWeights,
+    pub output: OutputWeights,
+}
+
+impl LinearAttentionWeights {
+    /// `layer_prefix` is the tensor name prefix of the layer, ending with a dot.
+    pub fn load(src: &mut WeightSource, layer_prefix: &str) -> Result<Self> {
+        let prefix = format!("{layer_prefix}linear_attn.");
+        Ok(Self {
+            qkv: QkvWeights::load(src, &prefix)?,
+            gates: GateWeights::load(src, &prefix)?,
+            output: OutputWeights::load(src, &prefix)?,
+        })
+    }
+}
+
 impl QkvWeights {
-    pub fn load(src: &mut WeightSource) -> Result<Self> {
+    pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
         let channels = 2 * QK_DIM + V_DIM;
         Ok(Self {
-            projection: src.tensor(
-                &format!("{LINEAR_ATTN}in_proj_qkv.weight"),
-                &[channels, WIDTH],
-            )?,
+            projection: src.tensor(&format!("{prefix}in_proj_qkv.weight"), &[channels, WIDTH])?,
             conv: src.tensor(
-                &format!("{LINEAR_ATTN}conv1d.weight"),
+                &format!("{prefix}conv1d.weight"),
                 &[channels, 1, CONV_KERNEL],
             )?,
         })
@@ -66,22 +80,22 @@ impl QkvWeights {
 }
 
 impl OutputWeights {
-    pub fn load(src: &mut WeightSource) -> Result<Self> {
+    pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
         Ok(Self {
-            proj_z: src.tensor(&format!("{LINEAR_ATTN}in_proj_z.weight"), &[V_DIM, WIDTH])?,
-            norm: src.tensor(&format!("{LINEAR_ATTN}norm.weight"), &[HEAD_DIM])?,
-            out_proj: src.tensor(&format!("{LINEAR_ATTN}out_proj.weight"), &[WIDTH, V_DIM])?,
+            proj_z: src.tensor(&format!("{prefix}in_proj_z.weight"), &[V_DIM, WIDTH])?,
+            norm: src.tensor(&format!("{prefix}norm.weight"), &[HEAD_DIM])?,
+            out_proj: src.tensor(&format!("{prefix}out_proj.weight"), &[WIDTH, V_DIM])?,
         })
     }
 }
 
 impl GateWeights {
-    pub fn load(src: &mut WeightSource) -> Result<Self> {
+    pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
         Ok(Self {
-            proj_a: src.tensor(&format!("{LINEAR_ATTN}in_proj_a.weight"), &[V_HEADS, WIDTH])?,
-            proj_b: src.tensor(&format!("{LINEAR_ATTN}in_proj_b.weight"), &[V_HEADS, WIDTH])?,
-            a_log: src.tensor(&format!("{LINEAR_ATTN}A_log"), &[V_HEADS])?,
-            dt_bias: src.tensor(&format!("{LINEAR_ATTN}dt_bias"), &[V_HEADS])?,
+            proj_a: src.tensor(&format!("{prefix}in_proj_a.weight"), &[V_HEADS, WIDTH])?,
+            proj_b: src.tensor(&format!("{prefix}in_proj_b.weight"), &[V_HEADS, WIDTH])?,
+            a_log: src.tensor(&format!("{prefix}A_log"), &[V_HEADS])?,
+            dt_bias: src.tensor(&format!("{prefix}dt_bias"), &[V_HEADS])?,
         })
     }
 }
@@ -227,16 +241,16 @@ pub fn delta_rule_step(
     out
 }
 
-/// What layer 0 remembers between the tokens of one sequence: the
+/// What one linear attention layer remembers between the tokens of one sequence: the
 /// convolution history and the recurrent memory of the delta rule.
-pub struct Layer0State {
+pub struct LinearAttentionState {
     history: VecDeque<Vec<f32>>,
     memory: Vec<f32>, // [V_HEADS][HEAD_DIM][HEAD_DIM] (head, k, v)
 }
 
 // Written by hand: the derived Default would give an empty `memory`, but the
 // memory must start as 32 × 128 × 128 zeros.
-impl Default for Layer0State {
+impl Default for LinearAttentionState {
     fn default() -> Self {
         Self {
             history: VecDeque::new(),
@@ -245,7 +259,7 @@ impl Default for Layer0State {
     }
 }
 
-impl Layer0State {
+impl LinearAttentionState {
     /// The recurrent memory, for tests.
     #[cfg(test)]
     pub fn memory(&self) -> &[f32] {
@@ -269,12 +283,15 @@ pub struct AttentionOutputs {
 /// The whole block for one token: `mixed` (the hyper connection output) in,
 /// `attn_out` and the intermediate results out. Updates `state`.
 pub fn linear_attention_step(
-    qkv: &QkvWeights,
-    gate_weights: &GateWeights,
-    output: &OutputWeights,
+    weights: &LinearAttentionWeights,
     mixed: &[f32],
-    state: &mut Layer0State,
+    state: &mut LinearAttentionState,
 ) -> AttentionOutputs {
+    let LinearAttentionWeights {
+        qkv,
+        gates: gate_weights,
+        output,
+    } = weights;
     let raw = project(&qkv.projection, mixed);
     let activated = conv_step(&raw, &qkv.conv, &mut state.history);
     let (query, rest) = activated.split_at(QK_DIM);

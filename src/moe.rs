@@ -1,4 +1,4 @@
-//! Mixture-of-experts block of layer 0: router, 8 routed experts and the
+//! Mixture-of-experts block of a decoder layer: router, 8 routed experts and the
 //! shared expert.
 //!
 //! Reference: Qwen4MoeTextSparseMoeBlock (Qwen4MoeTextTopKRouter,
@@ -18,8 +18,6 @@ pub const EXPERTS: usize = 256; // num_experts
 pub const TOP_K: usize = 8; // num_experts_per_tok
 const MOE_DIM: usize = 512; // moe_intermediate_size = shared_expert_intermediate_size
 
-const MLP: &str = "model.language_model.layers.0.mlp.";
-
 /// Weights of the MoE router.
 pub struct RouterWeights {
     pub gate: Vec<f32>, // [EXPERTS, WIDTH]
@@ -33,30 +31,52 @@ pub struct SharedExpertWeights {
     pub gate: Vec<f32>,      // [1, WIDTH] shared_expert_gate
 }
 
-impl RouterWeights {
-    pub fn load(src: &mut WeightSource) -> Result<Self> {
+/// All the weights of one MoE block that are kept in memory, plus the names
+/// of the routed expert tensors, which are read on demand.
+pub struct MoeWeights {
+    pub router: RouterWeights,
+    pub shared: SharedExpertWeights,
+    gate_up_name: String, // [EXPERTS, 2 · MOE_DIM, WIDTH]
+    down_name: String,    // [EXPERTS, WIDTH, MOE_DIM]
+}
+
+impl MoeWeights {
+    /// `layer_prefix` is the tensor name prefix of the layer, ending with a dot.
+    pub fn load(src: &mut WeightSource, layer_prefix: &str) -> Result<Self> {
+        let prefix = format!("{layer_prefix}mlp.");
         Ok(Self {
-            gate: src.tensor(&format!("{MLP}gate.weight"), &[EXPERTS, WIDTH])?,
+            router: RouterWeights::load(src, &prefix)?,
+            shared: SharedExpertWeights::load(src, &prefix)?,
+            gate_up_name: format!("{prefix}experts.gate_up_proj"),
+            down_name: format!("{prefix}experts.down_proj"),
+        })
+    }
+}
+
+impl RouterWeights {
+    pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
+        Ok(Self {
+            gate: src.tensor(&format!("{prefix}gate.weight"), &[EXPERTS, WIDTH])?,
         })
     }
 }
 
 impl SharedExpertWeights {
-    pub fn load(src: &mut WeightSource) -> Result<Self> {
+    pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
         Ok(Self {
             gate_proj: src.tensor(
-                &format!("{MLP}shared_expert.gate_proj.weight"),
+                &format!("{prefix}shared_expert.gate_proj.weight"),
                 &[MOE_DIM, WIDTH],
             )?,
             up_proj: src.tensor(
-                &format!("{MLP}shared_expert.up_proj.weight"),
+                &format!("{prefix}shared_expert.up_proj.weight"),
                 &[MOE_DIM, WIDTH],
             )?,
             down_proj: src.tensor(
-                &format!("{MLP}shared_expert.down_proj.weight"),
+                &format!("{prefix}shared_expert.down_proj.weight"),
                 &[WIDTH, MOE_DIM],
             )?,
-            gate: src.tensor(&format!("{MLP}shared_expert_gate.weight"), &[1, WIDTH])?,
+            gate: src.tensor(&format!("{prefix}shared_expert_gate.weight"), &[1, WIDTH])?,
         })
     }
 }
@@ -100,15 +120,16 @@ pub fn gated_mlp(gate: &[f32], up: &[f32], down: &[f32], x: &[f32]) -> Vec<f32> 
 /// weight · expert(x). The experts are read from `src` one at a time, only
 /// the 8 chosen ones (≈12 MB each in FP32).
 /// Keeping them in memory across tokens is a later optimization.
-pub fn routed_experts(src: &mut WeightSource, routing: &Routing, x: &[f32]) -> Result<Vec<f32>> {
+pub fn routed_experts(
+    weights: &MoeWeights,
+    src: &mut WeightSource,
+    routing: &Routing,
+    x: &[f32],
+) -> Result<Vec<f32>> {
     let mut sum = vec![0.0; WIDTH];
     for (&id, &weight) in routing.experts.iter().zip(&routing.weights) {
-        let gate_up = src.slice(
-            &format!("{MLP}experts.gate_up_proj"),
-            id,
-            &[2 * MOE_DIM, WIDTH],
-        )?;
-        let down = src.slice(&format!("{MLP}experts.down_proj"), id, &[WIDTH, MOE_DIM])?;
+        let gate_up = src.slice(&weights.gate_up_name, id, &[2 * MOE_DIM, WIDTH])?;
+        let down = src.slice(&weights.down_name, id, &[WIDTH, MOE_DIM])?;
         // gate_up stacks the two matrices: gate = rows 0..MOE_DIM, up = the rest.
         let (gate, up) = gate_up.split_at(MOE_DIM * WIDTH);
         for (s, v) in sum.iter_mut().zip(gated_mlp(gate, up, &down, x)) {
@@ -147,17 +168,16 @@ pub struct MoeOutputs {
 /// in, `moe_out` and the intermediate results out. `src` provides the routed
 /// experts chosen for this token.
 pub fn moe_step(
-    router: &RouterWeights,
-    shared_weights: &SharedExpertWeights,
+    weights: &MoeWeights,
     src: &mut WeightSource,
     moe_input: &[f32],
 ) -> Result<MoeOutputs> {
-    let router_logits = project(&router.gate, moe_input);
+    let router_logits = project(&weights.router.gate, moe_input);
     let routing = route(&router_logits, TOP_K);
 
     // MoE output: routed experts plus the gated shared expert.
-    let expert_out = routed_experts(src, &routing, moe_input)?;
-    let shared = shared_expert(shared_weights, moe_input);
+    let expert_out = routed_experts(weights, src, &routing, moe_input)?;
+    let shared = shared_expert(&weights.shared, moe_input);
     let moe_out: Vec<f32> = expert_out
         .iter()
         .zip(&shared.gated)

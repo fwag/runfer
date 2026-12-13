@@ -2,6 +2,7 @@ mod config;
 mod hyper_connection;
 mod layer;
 mod linear_attention;
+mod model;
 mod moe;
 mod ops;
 mod safetensors;
@@ -9,9 +10,7 @@ mod safetensors;
 mod test_util;
 mod weights;
 
-use config::WIDTH;
-use hyper_connection::initial_streams;
-use layer::{Layer0, Layer0State, TokenOutputs};
+use layer::TokenOutputs;
 use linear_attention::HEAD_DIM;
 use serde_json::{json, Map, Value};
 use std::{error::Error, path::Path};
@@ -100,16 +99,9 @@ fn main() -> Result<()> {
         None => WeightSource::extracts()?,
         Some(dir) => WeightSource::checkpoint(Path::new(dir))?,
     };
-    let layer = Layer0::load(&mut source)?;
-
-    // One state per sequence: the convolution history crosses positions.
-    let mut state = Layer0State::default();
-    let mut positions = Vec::new();
-    for &token in &options.tokens {
-        let x = source.embedding(token, WIDTH)?;
-        let out = layer.step(&initial_streams(&x), &mut state, &mut source)?;
-        positions.push(position_json(&out));
-    }
+    // Only layer 0 can be loaded for now (see Layer::load).
+    let outputs = model::forward(&mut source, &options.tokens, 1)?;
+    let positions: Vec<Value> = outputs[0].iter().map(position_json).collect();
 
     println!("{}", Value::Array(positions));
     Ok(())

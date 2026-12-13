@@ -30,8 +30,9 @@ pub struct HyperConnWeights {
 }
 
 impl HyperConnWeights {
-    /// `prefix` selects the gate: `ATTN_HYPER` (before the attention block)
-    /// or `MLP_HYPER` (before the MoE block). The class is the same.
+    /// `prefix` is the full tensor name prefix of one gate, ending with a dot:
+    /// `<layer>.attn_hyper_connection.` (before the attention block) or
+    /// `<layer>.mlp_hyper_connection.` (before the MoE block). The class is the same.
     pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
         let full = STREAMS * WIDTH;
         Ok(Self {
@@ -52,7 +53,7 @@ impl HyperConnWeights {
     }
 }
 
-/// The four residual streams at the start of layer 0: the embedding repeated
+/// The four residual streams at the start of the first layer: the embedding repeated
 /// four times, as Qwen4MoeTextModel does. Returns [STREAMS × WIDTH].
 pub fn initial_streams(x: &[f32]) -> Vec<f32> {
     x.repeat(STREAMS)
