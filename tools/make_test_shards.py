@@ -21,8 +21,11 @@ ROOT = Path(__file__).resolve().parent.parent
 P = "model.language_model.layers.0."
 EMBED = "model.language_model.embed_tokens.weight"
 SHARDS = {
-    11: [P + "attn_hyper_connection.hc_norm.weight"],
-    31: [P + "linear_attn.conv1d.weight"],
+    11: [P + "attn_hyper_connection.hc_norm.weight",
+         P + "mlp_hyper_connection.input_mix_weight_down.weight"],
+    31: [P + "linear_attn.conv1d.weight",
+         P + "mlp_hyper_connection.hc_norm.weight",
+         P + "mlp_hyper_connection.input_mix_weight_up.weight"],
     32: [EMBED, P + "attn_hyper_connection.input_mix_weight_down.weight",
          P + "linear_attn.in_proj_qkv.weight", P + "linear_attn.in_proj_a.weight",
          P + "linear_attn.in_proj_b.weight"],
@@ -30,7 +33,9 @@ SHARDS = {
          P + "linear_attn.A_log", P + "linear_attn.dt_bias",
          P + "linear_attn.in_proj_z.weight", P + "linear_attn.norm.weight",
          P + "linear_attn.out_proj.weight",
-         P + "attn_hyper_connection.block_inject_weight.weight"],
+         P + "attn_hyper_connection.block_inject_weight.weight",
+         P + "mlp_hyper_connection.block_inject_weight.weight",
+         P + "mlp.gate.weight"],
 }
 
 
@@ -40,7 +45,7 @@ def main():
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
     weights = {}
-    for name in ("layer0", "qkv", "gates", "attn_out"):
+    for name in ("layer0", "qkv", "gates", "attn_out", "moe_router"):
         weights |= load_file(ROOT / f"data/{name}.safetensors")
     # Real rows: the IDs listed in the rows: metadata of the embedding extract.
     path = ROOT / "data/embedding.safetensors"

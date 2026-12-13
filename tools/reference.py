@@ -44,9 +44,20 @@ def embedding_row(token):
 def load_weights():
     """Merge the local extracts; BF16 values become FP32 without loss."""
     weights = {}
-    for name in ("layer0", "qkv", "gates", "attn_out"):
+    for name in ("layer0", "qkv", "gates", "attn_out", "moe_router"):
         weights |= load_file(ROOT / f"data/{name}.safetensors")
     return {k: v.float() for k, v in weights.items()}
+
+
+class ZeroExperts(torch.nn.Module):
+    """Stand-in for the 256 routed experts (real ones come in a later stage).
+
+    They run after every value we save, so returning zeros changes nothing we
+    capture; it only avoids allocating several GB of random expert weights.
+    """
+
+    def forward(self, hidden_states, selected_experts, routing_weights):
+        return torch.zeros_like(hidden_states)
 
 
 def load_module(module, weights, prefix, allowed_missing_prefixes):
@@ -72,14 +83,20 @@ def main():
     config = Qwen4MoeTextConfig(**json.loads((ROOT / "data/config.json").read_text())["text_config"])
     weights = load_weights()
 
-    # The whole layer 0 is the real Qwen4MoeTextDecoderLayer. Its MoE block
-    # runs after every point we save, so its (random) weights cannot change
-    # any saved value. We shrink it to 8 experts only to keep it small:
-    # 256 random experts would need several GB.
+    # The whole layer 0 is the real Qwen4MoeTextDecoderLayer. The experts run
+    # after every point we save, so their (random) weights cannot change any
+    # saved value. We build the layer with 8 experts only to keep it small
+    # (256 random experts would need several GB), then:
+    #  - replace the router with the real 256-expert one (full config), whose
+    #    weight is loaded below: its output IS saved;
+    #  - replace the experts with a stub returning zeros.
+    # mlp.shared_expert* stays random and unused by any saved value.
     small = copy.deepcopy(config)
     small.num_experts = 8
-    layer = load_module(ref.Qwen4MoeTextDecoderLayer(small, layer_idx=0), weights, LAYER,
-                        ("mlp.", "mlp_hyper_connection."))
+    layer = ref.Qwen4MoeTextDecoderLayer(small, layer_idx=0)
+    layer.mlp.gate = ref.Qwen4MoeTextTopKRouter(config)
+    layer.mlp.experts = ZeroExperts()
+    layer = load_module(layer, weights, LAYER, ("mlp.shared_expert",))
 
     x = torch.stack([embedding_row(t) for t in sequence])[None]  # [batch=1, seq, 2048]
     hyper = x.repeat(1, 1, config.hc_count)               # as in Qwen4MoeTextModel: 4 equal streams
@@ -105,6 +122,12 @@ def main():
         lambda module, args, output: hooks.update(mixed=output[0], inject=output[2]))
     layer.mlp_hyper_connection.register_forward_pre_hook(
         lambda module, args: hooks.update(streams=args[0]))
+
+    layer.mlp_hyper_connection.register_forward_hook(
+        lambda module, args, output: hooks.update(moe_input=output[0], moe_inject=output[2]))
+    layer.mlp.gate.register_forward_hook(
+        lambda module, args, output: hooks.update(
+            router_logits=output[0], expert_weights=output[1], expert_ids=output[2]))
 
     ref.torch_chunk_gated_delta_rule = spy
     try:
@@ -152,6 +175,13 @@ def main():
         "attn_out": hooks["attn_out"][0],                  # [seq, 2048] out_proj output
         "inject": hooks["inject"][0],                      # [seq, 4] 2·sigmoid weights
         "streams": hooks["streams"][0],                    # [seq, 8192] 4 streams after attention
+        "moe_input": hooks["moe_input"][0],                # [seq, 2048] mlp_hyper_connection output
+        "moe_inject": hooks["moe_inject"][0],              # [seq, 4]
+        "router_logits": hooks["router_logits"],           # [seq, 256]
+        "expert_weights": hooks["expert_weights"],         # [seq, 8] top-8 probs, renormalized
+        # IDs are saved as float32: exact for integers < 2^24 (here < 256), and
+        # it lets the Rust Shard reader and verify.py read every tensor the same way.
+        "expert_ids": hooks["expert_ids"],                 # [seq, 8]
     }
     golden = {k: v.float().contiguous() for k, v in golden.items()}
     out = ROOT / args.out
@@ -159,6 +189,13 @@ def main():
                                      "source": "transformers qwen4_moe, CPU FP32"})
     for name, value in golden.items():
         print(f"{name:12s} {list(value.shape)}  first: {value.flatten()[:3].tolist()}")
+    # How robust is the top-8 choice? Margin between the 8th and 9th probability.
+    probs = hooks["router_logits"].softmax(-1)
+    ranked = probs.sort(descending=True, dim=-1).values
+    for i, token in enumerate(sequence):
+        margin = (ranked[i, 7] - ranked[i, 8]).item()
+        print(f"token {i} ({token}) experts {hooks['expert_ids'][i].tolist()}  "
+              f"p8 {ranked[i, 7].item():.6f} p9 {ranked[i, 8].item():.6f} margin {margin:.3e}")
     print("wrote", out.relative_to(ROOT))
 
 
