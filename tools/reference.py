@@ -14,9 +14,20 @@ definition the reference ones, whatever the code computing them says.
 Default sequence: [7, 7], checked by verify.py against `--tokens=7,7`.
 Embedding rows: all tokens come from data/embedding.safetensors (rows selected
 with tools/extract.py NAME=I,J,K, listed in its rows: metadata).
+
+The MoE block is the real one too: the router, the 256-expert Qwen4MoeTextExperts,
+the shared expert and its gate. The expert tensors (3 GB in FP32) are created
+with torch.empty, which does not touch memory; only the experts chosen by the
+router for the sequence are copied in, from data/moe_experts.safetensors, at
+their original index. If the router picks an expert that was not extracted the
+script stops before saving: re-run tools/extract.py with the new IDs.
+
+Experts implementation: config._experts_implementation is None for a module used
+outside PreTrainedModel, so @use_experts_implementation falls back to the plain
+eager loop in Qwen4MoeTextExperts.forward (the code that is read in the class).
+It is set to "eager" explicitly below, and the oracle asserts it.
 """
 import argparse
-import copy
 import json
 from pathlib import Path
 
@@ -29,6 +40,7 @@ from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextCo
 ROOT = Path(__file__).resolve().parent.parent
 LAYER = "model.language_model.layers.0."
 EMBEDDING = "model.language_model.embed_tokens.weight"
+EXPERT_TENSORS = (LAYER + "mlp.experts.gate_up_proj", LAYER + "mlp.experts.down_proj")
 
 
 def embedding_row(token):
@@ -46,29 +58,41 @@ def load_weights():
     weights = {}
     for name in ("layer0", "qkv", "gates", "attn_out", "moe_router"):
         weights |= load_file(ROOT / f"data/{name}.safetensors")
+    # The shared expert and its gate (the 3D routed experts are loaded by load_experts).
+    shared = load_file(ROOT / "data/moe_experts.safetensors")
+    weights |= {k: v for k, v in shared.items() if k not in EXPERT_TENSORS}
     return {k: v.float() for k, v in weights.items()}
 
 
-class ZeroExperts(torch.nn.Module):
-    """Stand-in for the 256 routed experts (real ones come in a later stage).
+def load_experts(layer):
+    """Copy the extracted experts into their original indices of the 256-expert tensors.
 
-    They run after every value we save, so returning zeros changes nothing we
-    capture; it only avoids allocating several GB of random expert weights.
+    Returns the set of extracted expert IDs. The other slices stay uninitialized
+    (never touched): the caller must check that the router only picks extracted ones.
     """
+    path = ROOT / "data/moe_experts.safetensors"
+    available = None
+    with safe_open(path, "pt") as f:
+        for name in EXPERT_TENSORS:
+            ids = json.loads(f.metadata()["rows:" + name])
+            assert available is None or available == ids, "gate_up_proj and down_proj rows differ"
+            available = ids
+            param = getattr(layer.mlp.experts, name.rsplit(".", 1)[1])
+            slices = f.get_tensor(name)                    # [k, ...] BF16
+            assert slices.shape[1:] == param.shape[1:], (name, slices.shape, param.shape)
+            for row, expert in enumerate(ids):
+                param.data[expert] = slices[row].float()   # BF16 -> FP32 without loss
+    return set(available)
 
-    def forward(self, hidden_states, selected_experts, routing_weights):
-        return torch.zeros_like(hidden_states)
 
-
-def load_module(module, weights, prefix, allowed_missing_prefixes):
-    """Load the weights with that prefix and check which ones stay random."""
+def load_module(module, weights, prefix, loaded_apart):
+    """Load the weights with that prefix; every weight must be loaded, here or apart."""
     state = {k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)}
     result = module.load_state_dict(state, strict=False)
     assert not result.unexpected_keys, result.unexpected_keys
-    # Missing weights keep their random initialization: that is fine only if
-    # they are used AFTER the points we save.
-    # Allowed by name prefix: a whole sub-module (e.g. the MoE) may stay random.
-    stray = [k for k in result.missing_keys if not k.startswith(allowed_missing_prefixes)]
+    # Strict: the only weights not in `weights` are the ones loaded apart
+    # (the two big expert tensors, copied slice by slice).
+    stray = [k for k in result.missing_keys if k not in loaded_apart]
     assert not stray, stray
     return module.eval()
 
@@ -83,20 +107,13 @@ def main():
     config = Qwen4MoeTextConfig(**json.loads((ROOT / "data/config.json").read_text())["text_config"])
     weights = load_weights()
 
-    # The whole layer 0 is the real Qwen4MoeTextDecoderLayer. The experts run
-    # after every point we save, so their (random) weights cannot change any
-    # saved value. We build the layer with 8 experts only to keep it small
-    # (256 random experts would need several GB), then:
-    #  - replace the router with the real 256-expert one (full config), whose
-    #    weight is loaded below: its output IS saved;
-    #  - replace the experts with a stub returning zeros.
-    # mlp.shared_expert* stays random and unused by any saved value.
-    small = copy.deepcopy(config)
-    small.num_experts = 8
-    layer = ref.Qwen4MoeTextDecoderLayer(small, layer_idx=0)
-    layer.mlp.gate = ref.Qwen4MoeTextTopKRouter(config)
-    layer.mlp.experts = ZeroExperts()
-    layer = load_module(layer, weights, LAYER, ("mlp.shared_expert",))
+    # The whole layer 0 is the real Qwen4MoeTextDecoderLayer, with the full
+    # config: 256 experts. Their tensors come from torch.empty (not touched).
+    config._experts_implementation = "eager"
+    layer = ref.Qwen4MoeTextDecoderLayer(config, layer_idx=0)
+    assert layer.mlp.experts.config._experts_implementation == "eager"
+    layer = load_module(layer, weights, LAYER, {n[len(LAYER):] for n in EXPERT_TENSORS})
+    extracted = load_experts(layer)
 
     x = torch.stack([embedding_row(t) for t in sequence])[None]  # [batch=1, seq, 2048]
     hyper = x.repeat(1, 1, config.hc_count)               # as in Qwen4MoeTextModel: 4 equal streams
@@ -129,10 +146,33 @@ def main():
         lambda module, args, output: hooks.update(
             router_logits=output[0], expert_weights=output[1], expert_ids=output[2]))
 
+    def check_experts(module, args):
+        # Runs before the experts compute anything: slices that were not
+        # extracted are uninitialized memory, so the outputs would be garbage.
+        chosen = set(args[1].flatten().tolist())
+        missing = sorted(chosen - extracted)
+        if missing:
+            raise SystemExit(f"the router chose experts {missing} that are not in "
+                             "data/moe_experts.safetensors: re-run tools/extract.py with these IDs "
+                             f"(extracted: {sorted(extracted)})")
+
+    layer.mlp.experts.register_forward_pre_hook(check_experts)
+    layer.mlp.experts.register_forward_hook(
+        lambda module, args, output: hooks.update(expert_out=output))
+    layer.mlp.shared_expert.register_forward_hook(
+        lambda module, args, output: hooks.update(shared_expert_out=output))
+    # The hook sees the logit of shared_expert_gate; the sigmoid is applied here,
+    # exactly as Qwen4MoeTextSparseMoeBlock.forward does (F.sigmoid on that output).
+    layer.mlp.shared_expert_gate.register_forward_hook(
+        lambda module, args, output: hooks.update(shared_gate=torch.sigmoid(output)))
+    layer.mlp.register_forward_hook(
+        lambda module, args, output: hooks.update(moe_out=output))
+    layer.register_forward_hook(
+        lambda module, args, kwargs, output: hooks.update(layer_out=output), with_kwargs=True)
+
     ref.torch_chunk_gated_delta_rule = spy
     try:
         with torch.no_grad():
-            # The MoE part runs on random weights; its output is not used.
             layer(hyper, position_embeddings=None, attention_mask=None, conv_mask=None,
                   cache=None, ple_input_ids=None)
     finally:
@@ -182,6 +222,11 @@ def main():
         # IDs are saved as float32: exact for integers < 2^24 (here < 256), and
         # it lets the Rust Shard reader and verify.py read every tensor the same way.
         "expert_ids": hooks["expert_ids"],                 # [seq, 8]
+        "expert_out": hooks["expert_out"],                 # [seq, 2048] weighted sum of the 8 experts
+        "shared_expert_out": hooks["shared_expert_out"],   # [seq, 2048] before its gate
+        "shared_gate": hooks["shared_gate"],               # [seq, 1] sigmoid of the gate logit
+        "moe_out": hooks["moe_out"][0],                    # [seq, 2048] expert_out + gate * shared
+        "layer_out": hooks["layer_out"][0],                # [seq, 8192] the 4 streams after the layer
     }
     golden = {k: v.float().contiguous() for k, v in golden.items()}
     out = ROOT / args.out
