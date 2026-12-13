@@ -1,9 +1,18 @@
-mod layer0;
+mod config;
+mod hyper_connection;
+mod layer;
+mod linear_attention;
+mod moe;
 mod ops;
 mod safetensors;
+#[cfg(test)]
+mod test_util;
 mod weights;
 
-use layer0::{initial_streams, Layer0, Layer0State, TokenOutputs, HEAD_DIM, WIDTH};
+use config::WIDTH;
+use hyper_connection::initial_streams;
+use layer::{Layer0, Layer0State, TokenOutputs};
+use linear_attention::HEAD_DIM;
 use serde_json::{json, Map, Value};
 use std::{error::Error, path::Path};
 use weights::WeightSource;

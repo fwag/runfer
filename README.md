@@ -138,11 +138,19 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 
 ## Struttura del codice
 - `src/main.rs`: CLI (`Options`), ciclo per token e output JSON.
-- `src/layer0.rs`: costanti dalla config, pesi raggruppati per ramo (`HyperConnWeights`,
-  `QkvWeights`, `GateWeights`, `OutputWeights`, `RouterWeights`, `SharedExpertWeights`), `route` (top-8 del router),
-  `gated_mlp`, `routed_experts` (legge dal `WeightSource` gli 8 esperti scelti), `shared_expert`,
-  `Layer0::step` che calcola un token a partire dai quattro stream aggiornando `Layer0State`,
-  e le funzioni di calcolo con i loro test.
+- `src/config.rs`: costanti del modello condivise da più moduli (`WIDTH`, `STREAMS`, `RMS_NORM_EPS`),
+  ciascuna con il nome del `config.json`.
+- `src/hyper_connection.rs`: `HyperConnWeights` (con prefisso), `hyper_mix`, `injection_weights`,
+  `reinject` e `initial_streams` (i quattro stream esistono solo per le hyper connection).
+- `src/linear_attention.rs`: blocco Gated DeltaNet: `QkvWeights`, `GateWeights`, `OutputWeights`,
+  `conv_step`, `normalized_heads`, `delta_gates`, `delta_rule_step`, `gated_rms_norm`, lo stato
+  ricorrente `Layer0State` (storia della convoluzione e memoria) e `linear_attention_step`.
+- `src/moe.rs`: blocco MoE: `RouterWeights`, `SharedExpertWeights`, `route` (top-8 del router),
+  `gated_mlp`, `routed_experts` (legge dal `WeightSource` gli 8 esperti scelti), `shared_expert`
+  e `moe_step`.
+- `src/layer.rs`: `Layer0` e `TokenOutputs`; `Layer0::step` compone hyper connection, attenzione
+  lineare e MoE per un token; contiene il test contro l'oracolo (prompt "the sky is").
+- `src/test_util.rs`: helper condivisi dai test (solo `cfg(test)`).
 - `src/ops.rs`: `project`, `sigmoid`, `silu`, `softmax`, `softplus`.
 - `src/weights.rs`: `WeightSource`, cioè estratti locali o checkpoint con indice; `slice` legge
   una fetta lungo la dimensione 0 per indice originale (riga di embedding, esperto).

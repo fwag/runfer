@@ -3,7 +3,7 @@
 Diagrammi in Mermaid: si vedono renderizzati su GitHub/GitLab, in VS Code
 (estensione "Markdown Preview Mermaid Support") o su https://mermaid.live.
 
-Convenzioni: rettangoli = funzioni Rust (`src/layer0.rs`, `src/ops.rs`);
+Convenzioni: rettangoli = funzioni Rust (`src/hyper_connection.rs`, `src/linear_attention.rs`, `src/moe.rs`, `src/layer.rs`, `src/ops.rs`);
 etichette sulle frecce = shape dei vettori; in tratteggio le parti non
 ancora implementate.
 
@@ -33,7 +33,7 @@ flowchart TD
     classDef future stroke-dasharray: 5 5
 ```
 
-## Hyper connection: hyper_mix, injection_weights, reinject
+## Hyper connection: hyper_mix, injection_weights, reinject (src/hyper_connection.rs)
 
 Stesse funzioni per `attn_hyper` e `mlp_hyper`, cambiano solo i pesi
 (`HyperConnWeights::load(src, prefix)`).
@@ -49,7 +49,7 @@ flowchart TD
     re --> ns(["nuovi streams [8192]"])
 ```
 
-## Linear attention (Gated DeltaNet)
+## Linear attention (Gated DeltaNet) (src/linear_attention.rs)
 
 ```mermaid
 flowchart TD
@@ -79,7 +79,7 @@ flowchart TD
     op --> out(["attn_out [2048]"])
 ```
 
-## MoE
+## MoE (src/moe.rs)
 
 ```mermaid
 flowchart TD
@@ -97,10 +97,22 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    main["main.rs<br/>CLI e output JSON"] --> layer0
+    main["main.rs<br/>CLI e output JSON"] --> layer
     main --> weights
-    layer0["layer0.rs<br/>pesi per ramo + calcolo"] --> ops["ops.rs<br/>project, sigmoid, silu, softmax, softplus"]
-    layer0 --> weights["weights.rs<br/>WeightSource"]
+    main --> hc
+    layer["layer.rs<br/>Layer0: composizione del layer"] --> hc["hyper_connection.rs<br/>hyper_mix, reinject, initial_streams"]
+    layer --> la["linear_attention.rs<br/>Gated DeltaNet + Layer0State"]
+    layer --> moe["moe.rs<br/>router, esperti, esperto condiviso"]
+    hc --> cfg["config.rs<br/>WIDTH, STREAMS, RMS_NORM_EPS"]
+    la --> cfg
+    moe --> cfg
+    hc --> ops["ops.rs<br/>project, sigmoid, silu, softmax, softplus"]
+    la --> ops
+    moe --> ops
+    hc --> weights
+    la --> weights
+    moe --> weights["weights.rs<br/>WeightSource"]
+    layer --> weights
     weights --> st["safetensors.rs<br/>Shard, Tensor"]
     weights -.->|"Extracts"| data[("data/*.safetensors")]
     weights -.->|"Checkpoint"| idx[("model.safetensors.index.json<br/>+ shard")]
