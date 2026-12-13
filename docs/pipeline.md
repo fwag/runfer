@@ -3,19 +3,60 @@
 Diagrammi in Mermaid: si vedono renderizzati su GitHub/GitLab, in VS Code
 (estensione "Markdown Preview Mermaid Support") o su https://mermaid.live.
 
-## Flusso dei dati per un token
+Convenzioni: rettangoli = funzioni Rust (`src/layer0.rs`, `src/ops.rs`);
+etichette sulle frecce = shape dei vettori; in tratteggio le parti delle
+prossime tappe.
 
-Rettangoli: funzioni Rust (`src/layer0.rs`, `src/ops.rs`). Etichette sulle
-frecce: shape dei vettori. In tratteggio le parti delle prossime tappe (qui: gli esperti del blocco MoE).
+## Vista d'insieme di un layer
+
+Ogni layer ha la stessa struttura: due blocchi (attenzione e MoE), ciascuno
+racchiuso da una hyper connection che legge i quattro stream e poi vi
+reinietta l'uscita. Nei layer di tipo full_attention (3, 7, …, 39) cambia
+solo il blocco di attenzione.
 
 ```mermaid
 flowchart TD
     tok([token id]) --> emb["WeightSource::embedding"]
     emb -->|"x [2048]"| ini["initial_streams<br/>(x ripetuto 4 volte)"]
-    ini -->|"streams [8192]"| fg["hyper_mix<br/>(HyperConnWeights)"]
-    fg -->|"mixed [2048]"| pqkv["project(in_proj_qkv)"]
-    fg -->|"mixed [2048]"| dg["delta_gates<br/>(GateWeights)"]
-    fg -->|"mixed [2048]"| pz["project(in_proj_z)<br/>(OutputWeights)"]
+    ini -->|"streams [8192]"| hc1["hyper connection<br/>(attn_hyper)"]
+    hc1 -->|"mixed [2048]"| att["linear attention<br/>(Gated DeltaNet)"]
+    att -->|"attn_out [2048]"| re1["reinject"]
+    hc1 -->|"inject [4]"| re1
+    ini -->|"streams [8192]"| re1
+    re1 -->|"streams [8192]"| hc2["hyper connection<br/>(mlp_hyper)"]
+    hc2 -->|"moe_input [2048]"| moe["MoE"]
+    moe -->|"moe_out [2048]"| re2["reinject"]
+    hc2 -->|"moe_inject [4]"| re2
+    re1 -->|"streams [8192]"| re2
+    re2 -->|"streams [8192]"| next([layer successivo])
+    re2:::future
+    next:::future
+    classDef future stroke-dasharray: 5 5
+```
+
+## Hyper connection: hyper_mix, injection_weights, reinject
+
+Stesse funzioni per `attn_hyper` e `mlp_hyper`, cambiano solo i pesi
+(`HyperConnWeights::load(src, prefix)`).
+
+```mermaid
+flowchart TD
+    s(["streams [8192]"]) --> fg["hyper_mix<br/>RMS per stream, down/up, media"]
+    fg -->|"mixed [2048]"| blk([blocco: attenzione o MoE])
+    fg -->|"normalized [8192]"| iw["injection_weights<br/>2 · sigmoid(block_inject · normalized / 4)"]
+    blk -->|"out [2048]"| re["reinject<br/>stream[s] + inject[s] · out"]
+    iw -->|"inject [4]"| re
+    s --> re
+    re --> ns(["nuovi streams [8192]"])
+```
+
+## Linear attention (Gated DeltaNet)
+
+```mermaid
+flowchart TD
+    m(["mixed [2048]"]) --> pqkv["project(in_proj_qkv)"]
+    m --> dg["delta_gates<br/>(GateWeights)"]
+    m --> pz["project(in_proj_z)<br/>(OutputWeights)"]
 
     pqkv -->|"raw [8192]"| conv["conv_step<br/>(conv, history)"]
     hist[("history<br/>3 × raw [8192]")] <-.-> conv
@@ -36,18 +77,25 @@ flowchart TD
     mem[("memoria S<br/>[32, 128, 128]")] <--> rule
     pz -->|"z [4096] = 32 × 128"| gn
     gn -->|"gated [4096]"| op["project(out_proj)"]
-    op -->|"attn_out [2048]"| re["reinject<br/>stream[s] + inject[s] · attn_out"]
-    fg -->|"normalized [8192]"| iw["injection_weights<br/>2 · sigmoid(block_inject · normalized / 4)"]
-    iw -->|"inject [4]"| re
-    ini -->|"streams [8192]"| re
-    re -->|"streams [8192]"| fg2["hyper_mix<br/>(mlp_hyper)"]
-    fg2 -->|"moe_input [2048]"| rp["project(mlp.gate)"]
+    op --> out(["attn_out [2048]"])
+```
+
+## MoE
+
+```mermaid
+flowchart TD
+    x(["moe_input [2048]"]) --> rp["project(mlp.gate)"]
     rp -->|"router_logits [256]"| rt["route<br/>softmax, top-8, rinormalizza"]
-    rt -->|"expert_ids [8], expert_weights [8]"| moe([esperti del MoE, tappa 4b])
-    fg2 -->|"normalized [8192]"| iw2["injection_weights<br/>(mlp_hyper)"]
-    iw2 -->|"moe_inject [4]"| out2([reiniezione dell'uscita MoE, tappa 4b])
-    moe:::future
-    out2:::future
+    rt -->|"expert_ids [8], expert_weights [8]"| ex["8 esperti scelti<br/>down(SiLU(gate) ⊙ up), somma pesata"]
+    x --> ex
+    x --> sh["esperto condiviso<br/>sigmoid(shared_expert_gate · x) · MLP"]
+    ex --> sum["somma"]
+    sh --> sum
+    sum --> out(["moe_out [2048]"])
+    ex:::future
+    sh:::future
+    sum:::future
+    out:::future
     classDef future stroke-dasharray: 5 5
 ```
 
