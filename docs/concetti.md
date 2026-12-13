@@ -232,6 +232,41 @@ lo stampa per ogni token. Sui nostri dati è piccolo (da 4,5e-4 fino a 1,8e-6 pe
 la scelta è vicina a un pareggio, ma l'errore del nostro calcolo (~1e-5 sui logit) è ancora più
 piccolo, quindi gli ID coincidono.
 
+## Gli esperti, l'esperto condiviso e l'uscita del layer (tappa 4b)
+
+**SiLU.** `silu(x) = x · sigmoid(x)`: per x grande vale circa x, per x molto negativo circa 0, e in
+mezzo è una curva liscia (silu(0) = 0, silu(ln 3) = 0,75 · ln 3). È la "manopola" della sigmoid
+applicata al valore stesso: il segnale passa solo se è abbastanza positivo.
+
+**MLP con gate.** Ogni esperto è un piccolo MLP a tre matrici, con 512 neuroni intermedi:
+
+```
+h   = SiLU(gate · x) ⊙ (up · x)     [512]  ⊙ = prodotto elemento per elemento
+out = down · h                       [2048]
+```
+
+`gate · x` decide quanto lasciar passare di ogni componente di `up · x` (come la manopola del volume
+vista sopra, ma con SiLU al posto della sigmoid); `down` torna da 512 a 2048. Nel checkpoint `gate` e
+`up` dei 256 esperti stanno impilati in un unico tensore `gate_up_proj` `[256, 1024, 2048]`: per ogni esperto
+le righe 0..512 sono `gate`, le righe 512..1024 sono `up`.
+
+**Somma pesata.** I pesi sono quelli rinormalizzati del router: `expert_out = Σ peso_i · esperto_i(x)`
+sugli 8 esperti scelti (gli altri 248 non vengono nemmeno calcolati: per questo il modello ha 35 miliardi
+di parametri ma ne usa circa 3 per token).
+
+**Esperto condiviso.** Un nono MLP dello stesso tipo (512 neuroni) che elabora **tutti** i token. Il suo
+contributo è pesato da uno scalare appreso tra 0 e 1: `sigmoid(shared_expert_gate · x)`, con
+`shared_expert_gate` di forma `[1, 2048]`. Quindi `moe_out = expert_out + sigmoid(g · x) · shared(x)`.
+
+**Uscita del layer.** `moe_out` rientra nei quattro stream come l'uscita dell'attenzione:
+`layer_out[s] = streams[s] + moe_inject[s] · moe_out` (la stessa `reinject`), con gli `streams`
+aggiornati dopo l'attenzione.
+
+**Perché gli esperti si leggono a richiesta.** Un solo layer ha 256 esperti da circa 12 MB in FP32
+(3 GB in totale), ma per ogni token ne servono 8 (circa 100 MB). Caricarli tutti sprecherebbe memoria
+e tempo di lettura; si leggono dal file, solo quelli scelti dal router, a ogni token. Tenerli in cache
+tra un token e l'altro (molti si ripetono) è un'ottimizzazione per dopo.
+
 # Componenti dei layer successivi
 
 Non ancora implementati: servono per arrivare al primo token generato.

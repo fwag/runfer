@@ -4,8 +4,8 @@ Diagrammi in Mermaid: si vedono renderizzati su GitHub/GitLab, in VS Code
 (estensione "Markdown Preview Mermaid Support") o su https://mermaid.live.
 
 Convenzioni: rettangoli = funzioni Rust (`src/layer0.rs`, `src/ops.rs`);
-etichette sulle frecce = shape dei vettori; in tratteggio le parti delle
-prossime tappe.
+etichette sulle frecce = shape dei vettori; in tratteggio le parti non
+ancora implementate.
 
 ## Vista d'insieme di un layer
 
@@ -28,8 +28,7 @@ flowchart TD
     moe -->|"moe_out [2048]"| re2["reinject"]
     hc2 -->|"moe_inject [4]"| re2
     re1 -->|"streams [8192]"| re2
-    re2 -->|"streams [8192]"| next([layer successivo])
-    re2:::future
+    re2 -->|"layer_out [8192]"| next([layer successivo])
     next:::future
     classDef future stroke-dasharray: 5 5
 ```
@@ -86,17 +85,12 @@ flowchart TD
 flowchart TD
     x(["moe_input [2048]"]) --> rp["project(mlp.gate)"]
     rp -->|"router_logits [256]"| rt["route<br/>softmax, top-8, rinormalizza"]
-    rt -->|"expert_ids [8], expert_weights [8]"| ex["8 esperti scelti<br/>down(SiLU(gate) ⊙ up), somma pesata"]
+    rt -->|"expert_ids [8], expert_weights [8]"| ex["routed_experts<br/>legge i soli 8 esperti scelti;<br/>gated_mlp: down(SiLU(gate) ⊙ up), somma pesata"]
     x --> ex
-    x --> sh["esperto condiviso<br/>sigmoid(shared_expert_gate · x) · MLP"]
-    ex --> sum["somma"]
-    sh --> sum
+    x --> sh["shared_expert<br/>sigmoid(shared_expert_gate · x) · gated_mlp"]
+    ex -->|"expert_out [2048]"| sum["somma"]
+    sh -->|"shared_gate · shared_expert_out [2048]"| sum
     sum --> out(["moe_out [2048]"])
-    ex:::future
-    sh:::future
-    sum:::future
-    out:::future
-    classDef future stroke-dasharray: 5 5
 ```
 
 ## Moduli e dipendenze
@@ -105,7 +99,7 @@ flowchart TD
 flowchart LR
     main["main.rs<br/>CLI e output JSON"] --> layer0
     main --> weights
-    layer0["layer0.rs<br/>pesi per ramo + calcolo"] --> ops["ops.rs<br/>project, sigmoid, softmax, softplus"]
+    layer0["layer0.rs<br/>pesi per ramo + calcolo"] --> ops["ops.rs<br/>project, sigmoid, silu, softmax, softplus"]
     layer0 --> weights["weights.rs<br/>WeightSource"]
     weights --> st["safetensors.rs<br/>Shard, Tensor"]
     weights -.->|"Extracts"| data[("data/*.safetensors")]

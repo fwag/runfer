@@ -5,7 +5,11 @@ Eseguire nella directory gate:
 cargo run --release
 python verify.py
 ```
-Il programma Rust stampa un array JSON con un oggetto per ogni posizione della sequenza (senza argomenti: il solo token 7). Ogni oggetto contiene sempre tutte le grandezze del layer 0 (fino ai quattro stream prima del blocco MoE e al router del MoE), descritte più sotto. La verifica richiede NumPy.
+Il programma Rust stampa un array JSON con un oggetto per ogni posizione della sequenza (senza argomenti: il solo token 7). Ogni oggetto contiene sempre tutte le grandezze del layer 0 (dall'embedding fino ai quattro stream in uscita dal layer, incluso il blocco MoE con esperti e esperto condiviso), descritte più sotto. La verifica richiede NumPy.
+I 256 esperti di un layer pesano circa 3 GB in FP32: non si caricano in blocco. A ogni token
+si leggono dal file solo gli 8 scelti dal router (circa 12 MB ciascuno in FP32); mantenerli in
+memoria tra un token e l'altro è un'ottimizzazione futura. Gli esperti di `data/moe_experts.safetensors`
+sono quelli scelti per i due prompt di prova: per altri token serve estrarre i nuovi ID.
 Per leggere un altro ID da un checkpoint completo (la directory deve contenere `model.safetensors.index.json`, che indica lo shard di ogni tensore):
 ```sh
 cargo run --release -- --tokens=42 ./qwen4
@@ -39,12 +43,19 @@ hanno lo stesso nome dei tensori dei file oracolo `data/golden_*.safetensors`:
   `attn_out` entra di fatto solo nel quarto stream.
 - `moe_input` [2048]: l'uscita di `mlp_hyper_connection` (stessa classe `GatedResidual`, pesi propri)
   applicata ai nuovi stream: l'ingresso del blocco MoE.
-- `moe_inject` [4]: i pesi di reiniezione di `mlp_hyper_connection` (per l'uscita del MoE, tappa 4b).
+- `moe_inject` [4]: i pesi di reiniezione di `mlp_hyper_connection` (per l'uscita del MoE).
 - `router_logits` [256]: `mlp.gate · moe_input`, un logit per esperto.
 - `expert_ids` [8]: gli ID dei top-8 esperti per probabilità decrescente (interi; l'oracolo li
   salva come float32, esatti sotto 2^24). Devono coincidere **esattamente** con l'oracolo.
 - `expert_weights` [8]: le probabilità softmax dei top-8, rinormalizzate a somma 1.
-  Gli esperti veri non sono ancora calcolati (tappa 4b): per ora c'è solo il router.
+- `expert_out` [2048]: la somma pesata (con `expert_weights`) degli 8 esperti scelti,
+  ciascuno `down · (SiLU(gate · x) ⊙ up · x)` con `x = moe_input`.
+- `shared_expert_out` [2048]: l'uscita dell'esperto condiviso (stessa forma di MLP, 512 neuroni
+  intermedi), prima del suo gate.
+- `shared_gate` [1]: `sigmoid(shared_expert_gate · moe_input)`, lo scalare che pesa l'esperto condiviso.
+- `moe_out` [2048]: `expert_out + shared_gate · shared_expert_out`.
+- `layer_out` [8192]: i quattro stream dopo l'intero layer, cioè `streams + moe_inject · moe_out`
+  (stessa `reinject` usata dopo l'attenzione). È l'ingresso del layer 1.
 
 Ogni posizione parte dall'embedding ripetuto quattro volte (`initial_streams`) e calcola `hyper_mix`; la storia della convoluzione (`conv_step` tiene
 fino a tre proiezioni precedenti in ordine temporale) è condivisa tra le posizioni.
@@ -75,8 +86,8 @@ come 32 teste da 128 (`value` a blocchi di 128). Ogni testa Q/K h serve le teste
 nella ricorrenza. Esempio: `cargo run --release -- --tokens=7,7 | jq '.[0].query_heads[0][:3]'`.
 
 ## Oracolo transformers
-`tools/reference.py` esegue il vero `Qwen4MoeTextDecoderLayer` di transformers (layer 0, con router vero a 256 esperti
-e esperti sostituiti da uno stub a zeri: girano dopo tutti i punti salvati) e cattura i valori intermedi con hook,
+`tools/reference.py` esegue il vero `Qwen4MoeTextDecoderLayer` di transformers (layer 0, completo: router, 256 esperti
+veri, esperto condiviso e il suo gate) e cattura i valori intermedi con hook,
 per la sequenza [7, 7] e salva le attivazioni in `data/golden_layer0.safetensors`.
 `verify.py` confronta l'uscita Rust anche con questo file, tensore per tensore (stesso nome della chiave JSON). L'ambiente Python si crea
 seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, escluso da git).
@@ -85,8 +96,16 @@ seguendo le istruzioni in `tools/requirements.txt` (venv in `tools/.venv`, esclu
 `data/moe_router.safetensors` contiene i pesi BF16 del router del layer 0: `mlp.gate.weight`
 [256, 2048] (shard 33) e i quattro tensori di `mlp_hyper_connection` (`hc_norm` e
 `input_mix_weight_up` nello shard 31, `input_mix_weight_down` nell'11, `block_inject_weight` nel 33).
-Nell'oracolo il router è quello vero a 256 esperti; gli esperti sono sostituiti da uno stub che
-restituisce zeri (girano dopo tutti i punti salvati).
+`data/moe_experts.safetensors` contiene i pesi BF16 del MoE del layer 0: i 32 esperti scelti dal
+router nelle due sequenze di prova (`experts.gate_up_proj` [32, 1024, 2048] dallo shard 11 e
+`experts.down_proj` [32, 2048, 512] dallo shard 12, con gli ID originali nei metadati `rows:`) più
+l'esperto condiviso (`shared_expert.{gate,up,down}_proj.weight`) e `shared_expert_gate.weight` [1, 2048]
+dallo shard 32. L'oracolo crea gli esperti a 256 con `torch.empty` (non occupa memoria finché non si
+scrive), copia le 32 fette estratte al loro indice originale e si ferma con un errore chiaro se il router
+sceglie un esperto non estratto (in quel caso rieseguire `tools/extract.py` con i nuovi ID).
+Usa l'implementazione `eager` di `Qwen4MoeTextExperts` (il ciclo sugli esperti che si legge nella classe).
+Nessun peso resta casuale: il caricamento è rigoroso. `shared_gate` è la sigmoide del logit catturato
+dall'hook su `shared_expert_gate`, come fa `Qwen4MoeTextSparseMoeBlock.forward`.
 `data/attn_out.safetensors` contiene `in_proj_z`, `linear_attn.norm`, `out_proj` e `block_inject_weight` (tutti BF16, shard 33).
 
 ## Prompt reale "the sky is"
@@ -120,14 +139,19 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 ## Struttura del codice
 - `src/main.rs`: CLI (`Options`), ciclo per token e output JSON.
 - `src/layer0.rs`: costanti dalla config, pesi raggruppati per ramo (`HyperConnWeights`,
-  `QkvWeights`, `GateWeights`, `OutputWeights`, `RouterWeights`), `route` (top-8 del router), `Layer0::step` che calcola un token a partire
-  dai quattro stream aggiornando `Layer0State`, e le funzioni di calcolo con i loro test.
-- `src/ops.rs`: `project`, `sigmoid`, `softmax`, `softplus`.
-- `src/weights.rs`: `WeightSource`, cioè estratti locali o checkpoint con indice.
+  `QkvWeights`, `GateWeights`, `OutputWeights`, `RouterWeights`, `SharedExpertWeights`), `route` (top-8 del router),
+  `gated_mlp`, `routed_experts` (legge dal `WeightSource` gli 8 esperti scelti), `shared_expert`,
+  `Layer0::step` che calcola un token a partire dai quattro stream aggiornando `Layer0State`,
+  e le funzioni di calcolo con i loro test.
+- `src/ops.rs`: `project`, `sigmoid`, `silu`, `softmax`, `softplus`.
+- `src/weights.rs`: `WeightSource`, cioè estratti locali o checkpoint con indice; `slice` legge
+  una fetta lungo la dimensione 0 per indice originale (riga di embedding, esperto).
 - `src/safetensors.rs`: lettore del formato.
 - `docs/pipeline.md`: diagrammi Mermaid del flusso dei dati e dei moduli.
 - `docs/concetti.md`: le operazioni spiegate in modo semplice e il diagramma delle teste.
 
 Per provare il ramo checkpoint senza scaricarlo, `tools/make_test_shards.py DIR` crea un
-finto checkpoint dagli estratti (stessi nomi di file e indice). La tabella ha righe vere per gli ID 7, 1719, 12515, 369. Le uscite di
+finto checkpoint dagli estratti (stessi nomi di file e indice). La tabella ha righe vere per gli ID 7, 1719, 12515, 369;
+i due tensori degli esperti hanno 256 fette (zeri tranne i 32 estratti, al loro indice originale): circa 1,5 GB,
+quindi usare una directory su disco (`target/fake_ckpt`, `target/` è escluso da git), non un `/tmp` in RAM. Le uscite di
 `cargo run --release -- --tokens=... DIR` devono coincidere con quelle senza `DIR`.

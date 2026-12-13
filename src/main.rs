@@ -15,7 +15,8 @@ const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [checkpoint_dir]
   checkpoint_dir  read the weights from a full checkpoint instead of data/
   output: a JSON array with one object per position, with the keys
   mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta, core_attn_out,
-  z, attn_out, inject, streams, moe_input, moe_inject, router_logits, expert_ids, expert_weights";
+  z, attn_out, inject, streams, moe_input, moe_inject, router_logits, expert_ids, expert_weights,
+  expert_out, shared_expert_out, shared_gate, moe_out, layer_out";
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -76,6 +77,11 @@ fn position_json(out: &TokenOutputs) -> Value {
     map.insert("router_logits".into(), json!(out.router_logits));
     map.insert("expert_ids".into(), json!(out.routing.experts));
     map.insert("expert_weights".into(), json!(out.routing.weights));
+    map.insert("expert_out".into(), json!(out.expert_out));
+    map.insert("shared_expert_out".into(), json!(out.shared_expert_out));
+    map.insert("shared_gate".into(), json!([out.shared_gate]));
+    map.insert("moe_out".into(), json!(out.moe_out));
+    map.insert("layer_out".into(), json!(out.layer_out));
     Value::Object(map)
 }
 
@@ -92,7 +98,7 @@ fn main() -> Result<()> {
     let mut positions = Vec::new();
     for &token in &options.tokens {
         let x = source.embedding(token, WIDTH)?;
-        let out = layer.step(&initial_streams(&x), &mut state);
+        let out = layer.step(&initial_streams(&x), &mut state, &mut source)?;
         positions.push(position_json(&out));
     }
 

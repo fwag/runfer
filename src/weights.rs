@@ -23,10 +23,18 @@ pub enum WeightSource {
 impl WeightSource {
     pub fn extracts() -> Result<Self> {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-        let files = ["layer0", "qkv", "gates", "attn_out", "moe_router", "embedding"]
-            .iter()
-            .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
-            .collect::<Result<Vec<_>>>()?;
+        let files = [
+            "layer0",
+            "qkv",
+            "gates",
+            "attn_out",
+            "moe_router",
+            "moe_experts",
+            "embedding",
+        ]
+        .iter()
+        .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
+        .collect::<Result<Vec<_>>>()?;
         Ok(Self::Extracts(files))
     }
 
@@ -78,12 +86,14 @@ impl WeightSource {
         Ok(t.data)
     }
 
-    /// The row of the embedding table for `token`.
-    pub fn embedding(&mut self, token: usize, width: usize) -> Result<Vec<f32>> {
+    /// One slice along dimension 0 of `name` (a row of the embedding table, one
+    /// expert of a 3D expert tensor), by its ORIGINAL index in the checkpoint.
+    /// The extracts keep only some slices and list their original indices in the
+    /// `rows:NAME` metadata. Checks that the slice has the expected shape.
+    pub fn slice(&mut self, name: &str, index: usize, shape: &[usize]) -> Result<Vec<f32>> {
         let t = match self {
             Self::Extracts(files) => {
-                // The extract lists the original IDs of its rows in the metadata.
-                let key = format!("rows:{EMBED_TOKENS}");
+                let key = format!("rows:{name}");
                 let mut available = Vec::new();
                 let mut found = None;
                 for (n, file) in files.iter().enumerate() {
@@ -91,26 +101,29 @@ impl WeightSource {
                         continue;
                     };
                     let ids: Vec<usize> = serde_json::from_str(text)?;
-                    match ids.iter().position(|id| *id == token) {
-                        Some(row) => found = Some((n, row)),
+                    match ids.iter().position(|id| *id == index) {
+                        Some(position) => found = Some((n, position)),
                         None => available.extend(ids),
                     }
                 }
-                let Some((n, row)) = found else {
+                let Some((n, position)) = found else {
                     return Err(format!(
-                        "token {token} is not in the extracts, available IDs: {available:?}"
+                        "{name}: index {index} is not in the extracts, available IDs: {available:?}"
                     )
                     .into());
                 };
-                files[n].read_row(EMBED_TOKENS, row)?
+                files[n].read_slice(name, position)?
             }
-            Self::Checkpoint { .. } => self
-                .shard_for(EMBED_TOKENS)?
-                .read_row(EMBED_TOKENS, token)?,
+            Self::Checkpoint { .. } => self.shard_for(name)?.read_slice(name, index)?,
         };
-        if t.shape != [width] {
-            return Err(format!("embedding: shape {:?}, expected [{width}]", t.shape).into());
+        if t.shape != shape {
+            return Err(format!("{name}[{index}]: shape {:?}, expected {shape:?}", t.shape).into());
         }
         Ok(t.data)
+    }
+
+    /// The row of the embedding table for `token`.
+    pub fn embedding(&mut self, token: usize, width: usize) -> Result<Vec<f32>> {
+        self.slice(EMBED_TOKENS, token, &[width])
     }
 }

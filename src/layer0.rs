@@ -14,8 +14,12 @@
 //!   new streams ─ hyper_mix (mlp_hyper) ─► moe_input, normalized
 //!   moe_input ─ project (RouterWeights) ─ route ─► expert IDs and weights
 //!   normalized ─ injection_weights (mlp_hyper) ─► moe_inject
+//!   moe_input, routing ─ gated_mlp per chosen expert (read on demand) ─► expert_out
+//!   moe_input ─ shared_expert (SharedExpertWeights) ─► shared_expert_out, shared_gate
+//!   expert_out + shared_gate · shared_expert_out ─► moe_out
+//!   streams, moe_out, moe_inject ─ reinject ─► layer_out
 
-use crate::ops::{project, sigmoid, softmax, softplus};
+use crate::ops::{project, sigmoid, silu, softmax, softplus};
 use crate::weights::WeightSource;
 use crate::Result;
 use std::collections::VecDeque;
@@ -31,6 +35,7 @@ pub const V_HEADS: usize = 32; // linear_num_value_heads
 pub const CONV_KERNEL: usize = 4; // linear_conv_kernel_dim
 pub const EXPERTS: usize = 256; // num_experts
 pub const TOP_K: usize = 8; // num_experts_per_tok
+pub const MOE_DIM: usize = 512; // moe_intermediate_size = shared_expert_intermediate_size
 const RMS_NORM_EPS: f32 = 1e-6;
 const QK_L2_EPS: f32 = 1e-6;
 const GROUP: usize = 2; // V heads per Q/K head: 32 / 16
@@ -51,6 +56,14 @@ pub struct HyperConnWeights {
 /// Weights of the MoE router.
 pub struct RouterWeights {
     pub gate: Vec<f32>, // [EXPERTS, WIDTH]
+}
+
+/// The shared expert, applied to every token, and its sigmoid gate.
+pub struct SharedExpertWeights {
+    pub gate_proj: Vec<f32>, // [MOE_DIM, WIDTH]
+    pub up_proj: Vec<f32>,   // [MOE_DIM, WIDTH]
+    pub down_proj: Vec<f32>, // [WIDTH, MOE_DIM]
+    pub gate: Vec<f32>,      // [1, WIDTH] shared_expert_gate
 }
 
 /// Weights of the Q/K/V branch: projection and per-channel causal convolution.
@@ -98,6 +111,26 @@ impl RouterWeights {
     pub fn load(src: &mut WeightSource) -> Result<Self> {
         Ok(Self {
             gate: src.tensor(&format!("{MLP}gate.weight"), &[EXPERTS, WIDTH])?,
+        })
+    }
+}
+
+impl SharedExpertWeights {
+    pub fn load(src: &mut WeightSource) -> Result<Self> {
+        Ok(Self {
+            gate_proj: src.tensor(
+                &format!("{MLP}shared_expert.gate_proj.weight"),
+                &[MOE_DIM, WIDTH],
+            )?,
+            up_proj: src.tensor(
+                &format!("{MLP}shared_expert.up_proj.weight"),
+                &[MOE_DIM, WIDTH],
+            )?,
+            down_proj: src.tensor(
+                &format!("{MLP}shared_expert.down_proj.weight"),
+                &[WIDTH, MOE_DIM],
+            )?,
+            gate: src.tensor(&format!("{MLP}shared_expert_gate.weight"), &[1, WIDTH])?,
         })
     }
 }
@@ -196,13 +229,13 @@ pub fn injection_weights(normalized: &[f32], w: &HyperConnWeights) -> Vec<f32> {
         .collect()
 }
 
-/// Adds the attention output to every stream, scaled by its own weight:
-/// new[s] = streams[s] + inject[s] · attn_out.
-pub fn reinject(streams: &[f32], attn_out: &[f32], inject: &[f32]) -> Vec<f32> {
-    assert_eq!(streams.len(), inject.len() * attn_out.len());
+/// Adds a block output (attention or MoE) to every stream, scaled by its own
+/// weight: new[s] = streams[s] + inject[s] · block_out.
+pub fn reinject(streams: &[f32], block_out: &[f32], inject: &[f32]) -> Vec<f32> {
+    assert_eq!(streams.len(), inject.len() * block_out.len());
     let mut result = Vec::with_capacity(streams.len());
-    for (stream, weight) in streams.chunks_exact(attn_out.len()).zip(inject) {
-        result.extend(stream.iter().zip(attn_out).map(|(s, a)| s + weight * a));
+    for (stream, weight) in streams.chunks_exact(block_out.len()).zip(inject) {
+        result.extend(stream.iter().zip(block_out).map(|(s, a)| s + weight * a));
     }
     result
 }
@@ -370,11 +403,63 @@ pub fn route(logits: &[f32], k: usize) -> Routing {
     }
 }
 
-/// All the layer 0 weights used so far.
+/// Reference: Qwen4MoeTextMLP, and the body of the loop in Qwen4MoeTextExperts.
+/// A gated MLP: down · (silu(gate · x) ⊙ (up · x)). `gate` and `up` are
+/// [d, x.len()], `down` is [x.len(), d]; the result has x.len() components.
+pub fn gated_mlp(gate: &[f32], up: &[f32], down: &[f32], x: &[f32]) -> Vec<f32> {
+    assert_eq!(gate.len(), up.len());
+    let hidden: Vec<f32> = project(gate, x)
+        .iter()
+        .zip(project(up, x))
+        .map(|(g, u)| silu(*g) * u)
+        .collect();
+    project(down, &hidden)
+}
+
+/// The routed experts for one token: sum over the chosen experts of
+/// weight · expert(x). The experts are read from `src` one at a time, only
+/// the 8 chosen ones (≈12 MB each in FP32).
+/// Keeping them in memory across tokens is a later optimization.
+pub fn routed_experts(src: &mut WeightSource, routing: &Routing, x: &[f32]) -> Result<Vec<f32>> {
+    let mut sum = vec![0.0; WIDTH];
+    for (&id, &weight) in routing.experts.iter().zip(&routing.weights) {
+        let gate_up = src.slice(
+            &format!("{MLP}experts.gate_up_proj"),
+            id,
+            &[2 * MOE_DIM, WIDTH],
+        )?;
+        let down = src.slice(&format!("{MLP}experts.down_proj"), id, &[WIDTH, MOE_DIM])?;
+        // gate_up stacks the two matrices: gate = rows 0..MOE_DIM, up = the rest.
+        let (gate, up) = gate_up.split_at(MOE_DIM * WIDTH);
+        for (s, v) in sum.iter_mut().zip(gated_mlp(gate, up, &down, x)) {
+            *s += weight * v;
+        }
+    }
+    Ok(sum)
+}
+
+/// What the shared expert contributes: the gated MLP output (before the
+/// gate), the gate sigmoid(shared_expert_gate · x), and their product.
+pub struct SharedExpert {
+    pub out: Vec<f32>,
+    pub gate: f32,
+    pub gated: Vec<f32>,
+}
+
+/// Reference: shared_expert and shared_expert_gate in Qwen4MoeTextSparseMoeBlock.
+pub fn shared_expert(w: &SharedExpertWeights, x: &[f32]) -> SharedExpert {
+    let out = gated_mlp(&w.gate_proj, &w.up_proj, &w.down_proj, x);
+    let gate = sigmoid(project(&w.gate, x)[0]);
+    let gated = out.iter().map(|v| gate * v).collect();
+    SharedExpert { out, gate, gated }
+}
+
+/// All the layer 0 weights, except the routed experts (read on demand).
 pub struct Layer0 {
     pub hyper: HyperConnWeights,
     pub mlp_hyper: HyperConnWeights,
     pub router: RouterWeights,
+    pub shared: SharedExpertWeights,
     pub qkv: QkvWeights,
     pub gates: GateWeights,
     pub output: OutputWeights,
@@ -406,7 +491,7 @@ impl Layer0State {
     }
 }
 
-/// Everything layer 0 computes for one token, up to the streams before the MoE.
+/// Everything layer 0 computes for one token.
 pub struct TokenOutputs {
     pub mixed: Vec<f32>,            // [WIDTH]
     pub query: Vec<f32>,            // [QK_DIM], after conv + SiLU, before the L2 norm
@@ -424,6 +509,11 @@ pub struct TokenOutputs {
     pub moe_inject: Vec<f32>,    // [STREAMS], weight of the MoE output in each stream
     pub router_logits: Vec<f32>, // [EXPERTS]
     pub routing: Routing,        // top-8 experts and their renormalized weights
+    pub expert_out: Vec<f32>,    // [WIDTH], weighted sum of the 8 routed experts
+    pub shared_expert_out: Vec<f32>, // [WIDTH], shared expert before its gate
+    pub shared_gate: f32,        // sigmoid(shared_expert_gate · moe_input)
+    pub moe_out: Vec<f32>,       // [WIDTH], expert_out + shared_gate · shared_expert_out
+    pub layer_out: Vec<f32>,     // [STREAMS × WIDTH], the streams after the whole layer
 }
 
 impl Layer0 {
@@ -432,6 +522,7 @@ impl Layer0 {
             hyper: HyperConnWeights::load(src, ATTN_HYPER)?,
             mlp_hyper: HyperConnWeights::load(src, MLP_HYPER)?,
             router: RouterWeights::load(src)?,
+            shared: SharedExpertWeights::load(src)?,
             qkv: QkvWeights::load(src)?,
             gates: GateWeights::load(src)?,
             output: OutputWeights::load(src)?,
@@ -440,8 +531,14 @@ impl Layer0 {
 
     /// Processes one token. `streams` are its four residual streams
     /// (`initial_streams` of the embedding); `state` carries the history of
-    /// the previous tokens of the same sequence.
-    pub fn step(&self, streams: &[f32], state: &mut Layer0State) -> TokenOutputs {
+    /// the previous tokens of the same sequence. `src` provides the routed
+    /// experts chosen for this token.
+    pub fn step(
+        &self,
+        streams: &[f32],
+        state: &mut Layer0State,
+        src: &mut WeightSource,
+    ) -> Result<TokenOutputs> {
         let HyperMix { mixed, normalized } = hyper_mix(streams, &self.hyper);
         let raw = project(&self.qkv.projection, &mixed);
         let activated = conv_step(&raw, &self.qkv.conv, &mut state.history);
@@ -475,7 +572,18 @@ impl Layer0 {
         let routing = route(&router_logits, TOP_K);
         let moe_inject = injection_weights(&moe_normalized, &self.mlp_hyper);
 
-        TokenOutputs {
+        // MoE output: routed experts plus the gated shared expert, then the
+        // same reinjection as after the attention.
+        let expert_out = routed_experts(src, &routing, &moe_input)?;
+        let shared = shared_expert(&self.shared, &moe_input);
+        let moe_out: Vec<f32> = expert_out
+            .iter()
+            .zip(&shared.gated)
+            .map(|(e, s)| e + s)
+            .collect();
+        let layer_out = reinject(&streams, &moe_out, &moe_inject);
+
+        Ok(TokenOutputs {
             query: query.to_vec(),
             key: key.to_vec(),
             value: value.to_vec(),
@@ -492,7 +600,12 @@ impl Layer0 {
             moe_inject,
             router_logits,
             routing,
-        }
+            expert_out,
+            shared_expert_out: shared.out,
+            shared_gate: shared.gate,
+            moe_out,
+            layer_out,
+        })
     }
 }
 
@@ -566,6 +679,11 @@ mod tests {
         let logits_ref = golden.read("router_logits").unwrap().data;
         let weights_ref = golden.read("expert_weights").unwrap().data;
         let moe_inject_ref = golden.read("moe_inject").unwrap().data;
+        let expert_out_ref = golden.read("expert_out").unwrap().data;
+        let shared_out_ref = golden.read("shared_expert_out").unwrap().data;
+        let shared_gate_ref = golden.read("shared_gate").unwrap().data;
+        let moe_out_ref = golden.read("moe_out").unwrap().data;
+        let layer_out_ref = golden.read("layer_out").unwrap().data;
         let ids_ref = golden.read("expert_ids").unwrap().data;
         let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
         let out_len = V_HEADS * HEAD_DIM;
@@ -573,7 +691,9 @@ mod tests {
         let mut state = Layer0State::default();
         for (i, token) in [1719, 12515, 369].into_iter().enumerate() {
             let x = source.embedding(token, WIDTH).unwrap();
-            let out = layer.step(&initial_streams(&x), &mut state);
+            let out = layer
+                .step(&initial_streams(&x), &mut state, &mut source)
+                .unwrap();
             let state_diff = assert_close(
                 &format!("token {i} state"),
                 state.memory(),
@@ -625,6 +745,31 @@ mod tests {
                 &out.moe_inject,
                 &moe_inject_ref[i * STREAMS..][..STREAMS],
             );
+            let expert_out_diff = assert_close(
+                &format!("token {i} expert_out"),
+                &out.expert_out,
+                &expert_out_ref[i * WIDTH..][..WIDTH],
+            );
+            let shared_out_diff = assert_close(
+                &format!("token {i} shared_expert_out"),
+                &out.shared_expert_out,
+                &shared_out_ref[i * WIDTH..][..WIDTH],
+            );
+            let shared_gate_diff = assert_close(
+                &format!("token {i} shared_gate"),
+                &[out.shared_gate],
+                &shared_gate_ref[i..][..1],
+            );
+            let moe_out_diff = assert_close(
+                &format!("token {i} moe_out"),
+                &out.moe_out,
+                &moe_out_ref[i * WIDTH..][..WIDTH],
+            );
+            let layer_out_diff = assert_close(
+                &format!("token {i} layer_out"),
+                &out.layer_out,
+                &layer_out_ref[i * streams_len..][..streams_len],
+            );
             // The IDs must match exactly (stored as exact small floats).
             let ids: Vec<f32> = out.routing.experts.iter().map(|&e| e as f32).collect();
             assert_eq!(ids, ids_ref[i * TOP_K..][..TOP_K], "token {i} expert_ids");
@@ -633,10 +778,29 @@ mod tests {
                  expert_weights {weights_diff:.3e}, moe_inject {moe_inject_diff:.3e}"
             );
             println!(
+                "token {i}: expert_out {expert_out_diff:.3e}, shared_expert_out {shared_out_diff:.3e}, \
+                 shared_gate {shared_gate_diff:.3e}, moe_out {moe_out_diff:.3e}, \
+                 layer_out {layer_out_diff:.3e}"
+            );
+            println!(
                 "token {i}: state {state_diff:.3e}, core_attn_out {out_diff:.3e}, z {z_diff:.3e}, \
                  attn_out {attn_diff:.3e}, inject {inject_diff:.3e}, streams {streams_diff:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn gated_mlp_on_a_hand_checked_example() {
+        // x = [1, 2], hidden size 1 (d = 1).
+        // gate = [[1, 0]] -> gate·x = 1; up = [[0, 1]] -> up·x = 2.
+        // silu(1) = 1 · sigmoid(1) ≈ 0.7310586; hidden = 0.7310586 · 2 = 1.4621172.
+        // down = [[1], [-2]] -> out = [1.4621172, -2.9242344].
+        let out = gated_mlp(&[1.0, 0.0], &[0.0, 1.0], &[1.0, -2.0], &[1.0, 2.0]);
+        assert!(close(&out, &[1.4621172, -2.9242344]));
+
+        // gate·x = 0 gives silu(0) = 0: the output is zero whatever up and down are.
+        let out = gated_mlp(&[1.0, 0.0], &[5.0, 7.0], &[3.0, 4.0], &[0.0, 9.0]);
+        assert_eq!(out, [0.0, 0.0]);
     }
 
     #[test]

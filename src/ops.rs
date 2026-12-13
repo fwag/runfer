@@ -13,6 +13,11 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// SiLU (swish): x * sigmoid(x).
+pub fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
 /// Softmax: exp(x_i - max) / sum_j exp(x_j - max). Subtracting the maximum does
 /// not change the result (it cancels in the ratio) but keeps every exponent
 /// <= 0, so exp cannot overflow.
@@ -43,6 +48,19 @@ mod tests {
         // max the exponents are [0, -1000], so the result is [1, 0].
         assert_eq!(softmax(&[1000.0, 0.0]), [1.0, 0.0]);
         assert_eq!(softmax(&[1000.0, 1000.0]), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn silu_on_hand_checked_values() {
+        // silu(0) = 0. silu(ln 3) = ln 3 * 3/4 (sigmoid(ln 3) = 3/(1+3)).
+        // silu(-ln 3) = -ln 3 * 1/4. For large x it tends to x, for very
+        // negative x to 0.
+        assert_eq!(silu(0.0), 0.0);
+        let l = 3.0_f32.ln();
+        assert!((silu(l) - 0.75 * l).abs() < 1e-6);
+        assert!((silu(-l) + 0.25 * l).abs() < 1e-6);
+        assert!((silu(20.0) - 20.0).abs() < 1e-5);
+        assert!(silu(-20.0).abs() < 1e-6);
     }
 
     #[test]
