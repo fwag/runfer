@@ -330,27 +330,42 @@ mod tests {
         }
     }
 
-    // --- Layer 1 (with PLE) against the oracle -------------------------------
+    // --- Layers k >= 1 against the oracle -----------------------------------
 
     const SKY: [usize; 3] = [1719, 12515, 369];
 
-    /// The layer 1 extracts are not versioned: without them the layer 1
-    /// oracle tests skip instead of failing.
-    fn layer1_cache_available() -> bool {
+    fn golden_path(layer: usize) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("data/golden_sky_layer{layer}.safetensors"))
+    }
+
+    /// The extracts of layers >= 1 are not versioned: without them the oracle
+    /// tests of that layer skip instead of failing. The n-gram rows exist
+    /// only for layers with a PLE block, so they are required when the
+    /// versioned golden file has `ngram_rows`.
+    fn cache_available(layer: usize) -> bool {
         let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/cache");
-        let present = ["layer1", "ngram_layer1", "experts_layer1"]
+        let mut names = vec![format!("layer{layer}"), format!("experts_layer{layer}")];
+        if Shard::open(&golden_path(layer))
+            .unwrap()
+            .contains("ngram_rows")
+        {
+            names.push(format!("ngram_layer{layer}"));
+        }
+        let present = names
             .iter()
             .all(|name| cache.join(format!("{name}.safetensors")).exists());
         if !present {
             println!(
-                "SKIPPED: data/cache/ is missing, run tools/prepare_layer.py 1 to enable this test"
+                "SKIPPED: data/cache/ lacks the layer {layer} files, run tools/prepare_layer.py {layer} to enable this test"
             );
         }
         present
     }
 
     /// Every key of the golden file with the actual values of one token,
-    /// named like the tensors of data/golden_sky_layer1.safetensors.
+    /// named like the tensors of data/golden_sky_layer{k}.safetensors.
+    /// The PLE keys are present only for layers with a PLE block.
     fn layer_keys(out: &TokenOutputs) -> Vec<(&'static str, Vec<f32>)> {
         let flat = |heads: &[Vec<f32>]| heads.concat();
         let mut keys = vec![
@@ -378,7 +393,9 @@ mod tests {
             ("moe_out", out.moe_out.clone()),
             ("layer_out", out.layer_out.clone()),
         ];
-        let ple = out.ple.as_ref().expect("layer 1 has a PLE block");
+        let Some(ple) = out.ple.as_ref() else {
+            return keys;
+        };
         keys.extend([
             ("ple_embedding", ple.embedding.clone()),
             ("ple_key_proj", ple.key_proj.clone()),
@@ -394,14 +411,20 @@ mod tests {
         keys
     }
 
-    /// Compares every key of the golden layer 1 file with the outputs of the
+    /// Compares every key of the golden file of `layer` with the outputs of the
     /// three tokens, prints the maximum absolute difference and the magnitude
     /// (largest |expected|) of each key, and asserts the tolerance `abs` + `rel`
     /// at the end, so that a failure shows all the numbers. `ngram_rows` and
     /// `expert_ids` must match exactly.
-    fn compare_with_layer1_golden(label: &str, outputs: &[TokenOutputs], abs: f32, rel: f32) {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_layer1.safetensors");
-        let mut golden = Shard::open(&path).unwrap();
+    fn compare_with_golden(
+        layer: usize,
+        label: &str,
+        outputs: &[TokenOutputs],
+        abs: f32,
+        rel: f32,
+    ) {
+        let mut golden = Shard::open(&golden_path(layer)).unwrap();
+        let has_ple = golden.contains("ngram_rows");
         let mut worst: Vec<(&str, f32, f32, bool)> = Vec::new(); // key, max diff, magnitude, within
         for (i, out) in outputs.iter().enumerate() {
             for (name, actual) in layer_keys(out) {
@@ -423,14 +446,16 @@ mod tests {
                     None => worst.push((name, max, magnitude, within)),
                 }
             }
-            // Exact: the hashed rows and the chosen experts.
-            let rows = golden.read_i64("ngram_rows").unwrap().data;
-            let ple = out.ple.as_ref().unwrap();
-            assert_eq!(
-                ple.ngram_rows,
-                rows[i * 16..][..16],
-                "{label} token {i} ngram_rows"
-            );
+            // Exact: the hashed rows (PLE layers only) and the chosen experts.
+            assert_eq!(out.ple.is_some(), has_ple, "{label}: PLE block vs golden");
+            if let Some(ple) = &out.ple {
+                let rows = golden.read_i64("ngram_rows").unwrap().data;
+                assert_eq!(
+                    ple.ngram_rows,
+                    rows[i * 16..][..16],
+                    "{label} token {i} ngram_rows"
+                );
+            }
             let ids = golden.read("expert_ids").unwrap().data;
             let ids_actual: Vec<f32> = out.routing.experts.iter().map(|&e| e as f32).collect();
             assert_eq!(
@@ -448,21 +473,21 @@ mod tests {
         assert!(failed.is_empty(), "{label}: out of tolerance: {failed:?}");
     }
 
-    #[test]
-    fn layer1_isolated_matches_the_oracle() {
-        if !layer1_cache_available() {
+    /// Layer `layer` alone, fed with the golden `layer_out` of the previous
+    /// layer, so that only this layer is under test.
+    fn check_isolated(layer: usize) {
+        if !cache_available(layer) {
             return;
         }
-        // The input of layer 1 is the golden output of layer 0, not our own,
-        // so that only layer 1 is under test.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_layer0.safetensors");
-        let layer0_out = Shard::open(&path).unwrap().read("layer_out").unwrap().data;
+        let input = Shard::open(&golden_path(layer - 1))
+            .unwrap()
+            .read("layer_out")
+            .unwrap()
+            .data;
         let mut source = WeightSource::extracts().unwrap();
-        let layer = Layer::load(&mut source, 1).unwrap();
-        let mut state = layer.new_state();
-        let state_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_layer1.safetensors");
-        let state_ref = Shard::open(&state_path)
+        let loaded = Layer::load(&mut source, layer).unwrap();
+        let mut state = loaded.new_state();
+        let state_ref = Shard::open(&golden_path(layer))
             .unwrap()
             .read("state")
             .unwrap()
@@ -470,26 +495,62 @@ mod tests {
         let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
         let mut outputs = Vec::new();
         for (i, token) in SKY.into_iter().enumerate() {
-            let streams = &layer0_out[i * STREAMS * WIDTH..][..STREAMS * WIDTH];
-            outputs.push(layer.step(token, streams, &mut state, &mut source).unwrap());
+            let streams = &input[i * STREAMS * WIDTH..][..STREAMS * WIDTH];
+            outputs.push(
+                loaded
+                    .step(token, streams, &mut state, &mut source)
+                    .unwrap(),
+            );
             let diff = assert_close(
-                &format!("token {i} state"),
+                &format!("layer {layer} token {i} state"),
                 state.attention.memory(),
                 &state_ref[i * state_len..][..state_len],
             );
             println!("token {i}: state {diff:.3e}");
         }
-        compare_with_layer1_golden("isolated", &outputs, 2e-5, 2e-5);
+        compare_with_golden(
+            layer,
+            &format!("layer {layer} isolated"),
+            &outputs,
+            2e-5,
+            2e-5,
+        );
+    }
+
+    /// Layers 0..=`layer` in Rust, each on the output of the previous one;
+    /// compares the last.
+    fn check_end_to_end(layer: usize) {
+        if !cache_available(layer) {
+            return;
+        }
+        let mut source = WeightSource::extracts().unwrap();
+        let outputs = crate::model::forward(&mut source, &SKY, layer + 1).unwrap();
+        compare_with_golden(
+            layer,
+            &format!("layer {layer} end to end"),
+            &outputs[layer],
+            2e-5,
+            2e-5,
+        );
+    }
+
+    #[test]
+    fn layer1_isolated_matches_the_oracle() {
+        check_isolated(1);
     }
 
     #[test]
     fn layers_0_and_1_end_to_end_match_the_oracle() {
-        if !layer1_cache_available() {
-            return;
-        }
-        let mut source = WeightSource::extracts().unwrap();
-        let outputs = crate::model::forward(&mut source, &SKY, 2).unwrap();
-        assert!(outputs[0][0].ple.is_none() && outputs[1][0].ple.is_some());
-        compare_with_layer1_golden("end to end", &outputs[1], 2e-5, 2e-5);
+        check_end_to_end(1);
+    }
+
+    #[test]
+    fn layer2_isolated_matches_the_oracle() {
+        check_isolated(2);
+    }
+
+    #[test]
+    fn layers_0_to_2_end_to_end_match_the_oracle() {
+        check_end_to_end(2);
     }
 }

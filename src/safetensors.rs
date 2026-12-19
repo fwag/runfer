@@ -49,6 +49,14 @@ impl Shard {
         self.header.get(name).is_some()
     }
 
+    /// The names of all tensors in the file.
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        let entries = self.header.as_object().into_iter().flatten();
+        entries
+            .map(|(name, _)| name.as_str())
+            .filter(|n| *n != "__metadata__")
+    }
+
     /// A string from the `__metadata__` section of the header.
     pub fn metadata(&self, key: &str) -> Option<&str> {
         self.header["__metadata__"][key].as_str()

@@ -3,14 +3,14 @@
 
 use crate::safetensors::Shard;
 use crate::Result;
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const EMBED_TOKENS: &str = "model.language_model.embed_tokens.weight";
 
 pub enum WeightSource {
-    /// The extracts in data/ (and the optional data/cache/): a few tensors and
-    /// some embedding rows.
+    /// The extracts in data/ and every file of the optional data/cache/: a few
+    /// tensors and some embedding rows.
     Extracts(Vec<Shard>),
     /// A full checkpoint: the index says which shard holds each tensor.
     /// Shards are opened the first time they are needed.
@@ -36,12 +36,34 @@ impl WeightSource {
         .iter()
         .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
         .collect::<Result<Vec<_>>>()?;
-        // The layer 1 extracts are not versioned (see tools/prepare_layer.py):
-        // without them layer 0 still works.
-        for name in ["layer1", "ngram_layer1", "experts_layer1"] {
-            let path = data.join("cache").join(format!("{name}.safetensors"));
-            if path.exists() {
+        // Every safetensors file in data/cache/ (not versioned, written by
+        // tools/prepare_layer.py: layer{k}, experts_layer{k}, ngram_layer{k}),
+        // in file name order. A new layer needs no code change, and without
+        // the directory layer 0 still works.
+        let cache = data.join("cache");
+        if cache.is_dir() {
+            let mut paths = Vec::new();
+            for entry in
+                std::fs::read_dir(&cache).map_err(|e| format!("{}: {e}", cache.display()))?
+            {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "safetensors") {
+                    paths.push(path);
+                }
+            }
+            paths.sort();
+            for path in paths {
                 files.push(Shard::open(&path)?);
+            }
+        }
+        // Tensor names contain the layer index, so they are unique across
+        // files: a duplicate means a stray or stale file.
+        let mut seen = HashSet::new();
+        for file in &files {
+            for name in file.tensor_names() {
+                if !seen.insert(name.to_string()) {
+                    return Err(format!("{name} is in more than one extract file").into());
+                }
             }
         }
         Ok(Self::Extracts(files))

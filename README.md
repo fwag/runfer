@@ -71,8 +71,8 @@ nell'uscita). CPU FP32.
 - Senza `--tokens=` la sequenza è il solo token 7.
 - `--layers=N` (default 1): esegue i primi N layer, uno alla volta (`model::forward`), e stampa
   l'uscita dell'**ultimo**. Con il default l'uscita è quella del layer 0, invariata. Con `--layers=2`
-  gli oggetti sono quelli del layer 1 (sui suoi stream reali, cioè sull'uscita del layer 0 calcolata da Rust)
-  e contengono anche le chiavi del PLE (vedi sotto). Servono i file di `data/cache/` (vedi "Layer 1 e PLE");
+  gli oggetti sono quelli del layer 1 (con `--layers=3` quelli del layer 2, senza PLE) (sui suoi stream reali, cioè sull'uscita del layer 0 calcolata da Rust)
+  e contengono anche le chiavi del PLE (vedi sotto). Servono i file di `data/cache/` (vedi "Layer 1 e PLE"); `WeightSource::extracts()` apre, oltre ai file di `data/`, **tutti** i `*.safetensors` di `data/cache/` in ordine di nome (un layer nuovo non richiede modifiche al codice; senza la cartella il layer 0 funziona) e rifiuta un nome di tensore presente in due file;
   i layer a full attention (3, 7, ...) e gli indici >= 40 sono rifiutati con un errore.
 - Argomento posizionale facoltativo `DIR`: legge i pesi da un checkpoint completo invece che
   dagli estratti in `data/`.
@@ -135,6 +135,7 @@ tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --out 'data
 `verify.py` ne controlla forme e distinzione tra le posizioni; Rust calcola tutte e tre le posizioni (`--tokens=1719,12515,369`) e `verify.py` confronta ogni tensore dell'oracolo con la chiave Rust dello stesso nome.
 
 ## Layer 1 e PLE (cache non versionata)
+Stato: Rust esegue i layer 0, 1 e 2 (`--layers=3`) e coincide con l'oracolo; il layer 2 è `linear_attention` senza PLE, con lo stesso codice di calcolo del layer 1 e solo i file `layer2` e `experts_layer2` in `data/cache/`.
 Il layer 1 è ancora `linear_attention`, ma ha in più il blocco PLE (prima dell'attenzione). I suoi pesi
 non stanno in `data/` (la quota LFS di GitHub è 1 GB) ma in `data/cache/`, escluso da git
 (`/data/cache/` in `.gitignore`). Si rigenera con `tools/prepare_layer.py 1` (solo richieste HTTP Range
@@ -206,11 +207,14 @@ file oracolo: `ngram_rows` [16] (interi, le righe globali della tabella), `ple_e
 - I token precedenti per l'hash sono EOS (248044) prima dell'inizio e **dopo ogni EOS** il contesto
   riparte (`_shift_right_ignore_eos`).
 - Test: hash, riparto dopo EOS, mappa riga globale -> shard, radice con segno e convoluzione con
-  valori calcolati a mano; poi due test contro l'oracolo (`layer1_isolated_matches_the_oracle`: il layer 1
-  riceve il `layer_out` **oracolo** del layer 0; `layers_0_and_1_end_to_end_match_the_oracle`: layer 0 e 1 in Rust).
-  Entrambi tollerano 2e-5 assoluto + 2e-5 relativo e si **saltano** (con un messaggio) se `data/cache/` manca.
-  `verify.py` esegue anche `--layers=2` e confronta con `golden_sky_layer1` (`ngram_rows` e `expert_ids` esatti)
-  se `data/cache/` esiste, altrimenti stampa che salta il controllo.
+  valori calcolati a mano; poi, per ogni layer k = 1, 2, due test contro l'oracolo (`layer{k}_isolated_matches_the_oracle`: il layer k
+  riceve il `layer_out` **oracolo** del layer k-1; `layers_0_and_1_end_to_end_match_the_oracle` e
+  `layers_0_to_2_end_to_end_match_the_oracle`: layer 0..k in Rust). Tutte le chiavi del golden sono confrontate;
+  `expert_ids` e (al layer 1) `ngram_rows` sono esatti. Tollerano 2e-5 assoluto + 2e-5 relativo e si **saltano**
+  (nominando `tools/prepare_layer.py k`) se i file di `data/cache/` di quel layer mancano. Per aggiungere il layer 3 basta
+  preparare i dati e aggiungere una riga di test (gli helper `check_isolated(k)` e `check_end_to_end(k)` sono parametrici).
+  `verify.py` esegue `--layers=k+1` per ogni layer k >= 1 con golden e cache presenti, confronta con
+  `golden_sky_layer{k}` e stampa quali layer salta.
 - Il finto checkpoint (`tools/make_test_shards.py`) resta solo per il layer 0: le 128 tabelle n-gram
   pesano 41 GB. Il percorso `Checkpoint` del PLE (nomi dei tensori shard, riga globale -> shard e riga locale)
   è coperto dal test unitario della mappa, non da una prova end to end.
@@ -241,10 +245,10 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
   `gated_mlp`, `routed_experts` (legge dal `WeightSource` gli 8 esperti scelti), `shared_expert`
   e `moe_step`.
 - `src/layer.rs`: `Layer`, `LayerState` (stato di attenzione lineare e, al layer 1, del PLE) e `TokenOutputs`; `Layer::load(src, indice)` costruisce il prefisso `model.language_model.layers.{indice}.`, carica il PLE al layer 1 e rifiuta i layer non ancora implementati (full attention: 3, 7, ..., 39; indice >= 40); `Layer::step(token, stream, stato, src)` compone PLE (se c'è), hyper connection, attenzione
-  lineare e MoE per un token; contiene i test contro l'oracolo (prompt "the sky is": layer 0, layer 1 isolato e layer 0+1).
+  lineare e MoE per un token; contiene i test contro l'oracolo (prompt "the sky is": layer 0, layer 1 e 2 isolati e layer 0+1, 0..2).
 - `src/test_util.rs`: helper condivisi dai test (solo `cfg(test)`).
 - `src/ops.rs`: `project`, `group_rms_norm` (RMSNorm per gruppi con `(1 + w)`, usata da `hyper_mix` e dal PLE), `sigmoid`, `silu`, `softmax`, `softplus`.
-- `src/weights.rs`: `WeightSource`, cioè estratti locali (più i tre file di `data/cache/` se esistono) o checkpoint con indice; `slice` legge
+- `src/weights.rs`: `WeightSource`, cioè estratti locali (più tutti i `*.safetensors` di `data/cache/` se esistono) o checkpoint con indice; `slice` legge
   una fetta lungo la dimensione 0 per indice originale (riga di embedding, esperto, riga di una tabella n-gram); `tensor_i64` legge i buffer I64 del PLE.
 - `src/safetensors.rs`: lettore del formato; `read_i64` legge i tensori I64 senza passare per f32 (i float li rifiutano).
 - `docs/pipeline.md`: diagrammi Mermaid del flusso dei dati e dei moduli.

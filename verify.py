@@ -185,13 +185,25 @@ print("sky beta[:, :3]:", sky["beta"][:, :3].tolist())
 compare_with_oracle("sky", rust_sky, root / "data/golden_sky_layer0.safetensors")
 print("Rust matches the transformers oracle at all 3 positions of 'the sky is'")
 
-# --- Layer 1 (PLE), only if the unversioned extracts are present --------------
-# Layer 1 runs on OUR layer 0 output (--layers=2), so errors accumulate; the
-# tolerance is the same as above.
-if (root / "data/cache/ngram_layer1.safetensors").exists():
-    rust_layer1 = run("1719,12515,369", layers=2)
-    assert len(rust_layer1) == 3
-    compare_with_oracle("layer1", rust_layer1, root / "data/golden_sky_layer1.safetensors")
-    print("Rust matches the transformers oracle for layer 1 (PLE) at all 3 positions")
-else:
-    print("layer 1 skipped: data/cache/ is missing (run tools/prepare_layer.py 1)")
+# --- Layers k >= 1, only those with their golden file AND cache extracts ------
+# Layer k runs on OUR output of layers 0..k-1 (--layers=k+1), so errors
+# accumulate; the tolerance is the same as above. Layers with a PLE block
+# also need ngram_layer{k} (the golden file has ngram_rows then).
+skipped = []
+for k in range(1, 40):
+    golden_path = root / f"data/golden_sky_layer{k}.safetensors"
+    if not golden_path.exists():
+        break
+    needed = [f"layer{k}", f"experts_layer{k}"]
+    if "ngram_rows" in read_safetensors(golden_path):
+        needed.append(f"ngram_layer{k}")
+    missing = [n for n in needed if not (root / f"data/cache/{n}.safetensors").exists()]
+    if missing:
+        skipped.append(f"layer {k} skipped: data/cache/ lacks {missing} (run tools/prepare_layer.py {k})")
+        continue
+    rust_layer = run("1719,12515,369", layers=k + 1)
+    assert len(rust_layer) == 3
+    compare_with_oracle(f"layer{k}", rust_layer, golden_path)
+    print(f"Rust matches the transformers oracle for layer {k} at all 3 positions")
+for message in skipped:
+    print(message)
