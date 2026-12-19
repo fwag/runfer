@@ -194,4 +194,4 @@ if (root / "data/cache/ngram_layer1.safetensors").exists():
     compare_with_oracle("layer1", rust_layer1, root / "data/golden_sky_layer1.safetensors")
     print("Rust matches the transformers oracle for layer 1 (PLE) at all 3 positions")
 else:
-    print("layer 1 skipped: data/cache/ is missing (run tools/fetch_layer1.sh)")
+    print("layer 1 skipped: data/cache/ is missing (run tools/prepare_layer.py 1)")

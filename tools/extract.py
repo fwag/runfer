@@ -62,15 +62,18 @@ def write_safetensors(path, tensors, extra_metadata=None):
             f.write(data)
 
 
-def main():
-    if len(sys.argv) < 3:
-        sys.exit(__doc__)
-    output, names = sys.argv[1], sys.argv[2:]
-    weight_map = json.loads(fetch("model.safetensors.index.json"))["weight_map"]
+def weight_map():
+    """Tensor name -> shard file, from the checkpoint index."""
+    return json.loads(fetch("model.safetensors.index.json"))["weight_map"]
+
+
+def extract(output, specs, weights=None):
+    """Write the tensors named by `specs` (NAME or NAME=I,J,K) into the safetensors `output`."""
+    weights = weights or weight_map()
     headers, tensors, metadata = {}, [], {}
-    for spec in names:
+    for spec in specs:
         name, _, rows = spec.partition("=")
-        shard = weight_map[name]
+        shard = weights[name]
         if shard not in headers:
             headers[shard] = shard_header(shard)
         header, data_start = headers[shard]
@@ -94,6 +97,12 @@ def main():
                   file=sys.stderr)
         tensors.append((name, meta["dtype"], shape, data))
     write_safetensors(output, tensors, metadata)
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    extract(sys.argv[1], sys.argv[2:])
 
 
 if __name__ == "__main__":

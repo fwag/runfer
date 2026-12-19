@@ -130,15 +130,15 @@ tools/.venv/bin/python -I tools/extract.py data/embedding.safetensors \
 ```
 `data/golden_sky_layer0.safetensors` è l'oracolo del layer 0 per questi tre token (seq = 3):
 ```sh
-tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --out data/golden_sky_layer0.safetensors
+tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --out 'data/golden_sky_layer{k}.safetensors'
 ```
 `verify.py` ne controlla forme e distinzione tra le posizioni; Rust calcola tutte e tre le posizioni (`--tokens=1719,12515,369`) e `verify.py` confronta ogni tensore dell'oracolo con la chiave Rust dello stesso nome.
 
 ## Layer 1 e PLE (cache non versionata)
 Il layer 1 è ancora `linear_attention`, ma ha in più il blocco PLE (prima dell'attenzione). I suoi pesi
 non stanno in `data/` (la quota LFS di GitHub è 1 GB) ma in `data/cache/`, escluso da git
-(`/data/cache/` in `.gitignore`). Si rigenera con `tools/fetch_layer1.sh` (solo richieste HTTP Range
-tramite `tools/extract.py`, circa 266 MB):
+(`/data/cache/` in `.gitignore`). Si rigenera con `tools/prepare_layer.py 1` (solo richieste HTTP Range
+tramite `tools/extract.py`, circa 266 MB; vedi "Preparare un layer"):
 - `data/cache/layer1.safetensors`: tutti i tensori di `model.language_model.layers.1.` tranne gli esperti
   e le 128 tabelle n-gram, compresi i buffer I64 `layer_multipliers` [3], `ngram_heads_offsets` [16] e
   `ngram_heads_vocab_sizes` [16] (`extract.py` copia i byte grezzi, quindi l'I64 resta tale). I
@@ -153,15 +153,8 @@ La tabella è divisa in 128 shard da 1 250 028 righe, concatenati in ordine nume
 L'oracolo non alloca la tabella (82 GB): il vero `Qwen4MoeTextNGramEmbedding.forward` calcola gli
 indici con il proprio hashing e il solo `nn.Embedding` è sostituito da un modulo che li registra e
 restituisce le righe estratte (o si ferma elencando le righe mancanti e le specifiche di `extract.py`).
-```sh
-# 1. quali righe servono (hashing ufficiale, nessuna tabella)
-tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --print-ngram-specs
-# 2. gli esperti mancanti li elenca il rifiuto dell'oracolo; poi
-tools/fetch_layer1.sh
-# 3. layer 0 (stesso file di prima, byte per byte uguale nei tensori) e layer 1 sui suoi stream
-tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --layers 2 \
-    --out data/golden_sky_layer0.safetensors
-```
+Le righe che servono si vedono con `tools/reference.py --tokens 1719,12515,369 --layers 2 --print-ngram-specs`
+(hashing ufficiale, nessuna tabella); `prepare_layer.py` le ottiene in modo programmatico.
 `data/golden_sky_layer1.safetensors` ([3, ...]) ha le stesse chiavi del layer 0 e in più: `ngram_rows`
 [3, 16] **int64** (gli indici arrivano a 1,6·10⁸, oltre 2²⁴: in float32 non sarebbero esatti),
 `ple_embedding` [3, 2048], `ple_gate` [3, 4] (sigmoide del gate con radice con segno, catturata dalla
@@ -170,6 +163,33 @@ vera `torch.sigmoid` chiamata nel PLE, senza ricalcolo), `ple_out` [3, 8192], `p
 `ple_conv_input` (uscita di `norm_conv`) e `ple_conv` (convoluzione + SiLU). Il layer 1 parte da
 `layer_out` del layer 0 con uno stato ricorrente nuovo e riceve `ple_input_ids` = gli ID dei token
 ([1, seq], int64, come `Qwen4MoeTextModel`).
+
+### Preparare un layer (`tools/prepare_layer.py N`)
+Per un layer `linear_attention` N >= 1 (i layer a full attention, 3, 7, ..., 39, non sono ancora
+implementati e vengono rifiutati) basta un comando, a patto che i layer 1..N-1 siano già preparati
+(altrimenti elenca i file mancanti):
+```sh
+tools/.venv/bin/python -I tools/prepare_layer.py 2        # --cache DIR, --force, --golden-out PATTERN
+```
+Passi, ognuno saltato se il suo file esiste già (salvo `--force`):
+1. `data/cache/layer{N}.safetensors`: tutti i tensori di `model.language_model.layers.{N}.` tranne
+   `mlp.experts.*` e le tabelle n-gram (i nomi vengono dall'indice del checkpoint);
+2. `data/cache/ngram_layer{N}.safetensors`: le righe n-gram della sequenza, solo per i layer con PLE (oggi il 1);
+3. `data/cache/experts_layer{N}.safetensors`: gli esperti scelti dal router del layer N. Si scoprono
+   eseguendo l'oracolo sui layer 0..N con `--report-experts FILE` (si ferma dopo il router dell'ultimo
+   layer e scrive un JSON con ID, p8, p9 e margine per token): gli esperti del layer N si conoscono
+   solo dopo aver eseguito i layer precedenti con i loro esperti veri;
+4. `data/golden_sky_layer{N}.safetensors` (versionato), da una seconda esecuzione dell'oracolo.
+
+Alla fine stampa dimensioni, ID degli esperti per token con il margine tra l'8° e il 9° e il tempo.
+Layout della cache: `data/cache/layer{N}.safetensors`, `experts_layer{N}.safetensors` e, per il layer con PLE,
+`ngram_layer{N}.safetensors` (non versionata). I golden versionati sono `data/golden_layer0.safetensors`
+([7, 7]) e `data/golden_sky_layer0`, `golden_sky_layer1`, `golden_sky_layer2` (sequenza "the sky is").
+
+Opzioni dell'oracolo (`tools/reference.py`): `--layers N` esegue i layer 0..N-1 in sequenza (uno solo in memoria,
+ognuno sull'uscita del precedente); `--cache DIR` (default `data/cache`); `--golden-layers 0,1` sceglie quali golden scrivere
+(default: solo l'ultimo layer eseguito); `--out PATTERN` con `{k}` (default `data/golden_layer{k}.safetensors` per [7, 7],
+`data/golden_sky_layer{k}.safetensors` altrimenti); `--report-experts FILE`; `--print-ngram-specs`.
 
 ### Il PLE in Rust (`src/ple.rs`)
 Il layer 1 è implementato: `cargo run --release -- --tokens=1719,12515,369 --layers=2` stampa gli

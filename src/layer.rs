@@ -343,7 +343,7 @@ mod tests {
             .all(|name| cache.join(format!("{name}.safetensors")).exists());
         if !present {
             println!(
-                "SKIPPED: data/cache/ is missing, run tools/fetch_layer1.sh to enable this test"
+                "SKIPPED: data/cache/ is missing, run tools/prepare_layer.py 1 to enable this test"
             );
         }
         present

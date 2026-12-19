@@ -22,15 +22,29 @@ router for the sequence are copied in, from data/moe_experts.safetensors, at
 their original index. If the router picks an expert that was not extracted the
 script stops before saving: re-run tools/extract.py with the new IDs.
 
-Layer 1 (--layers 2) runs the real Qwen4MoeTextDecoderLayer(config, layer_idx=1)
-on layer 0's output streams, with a fresh recurrent state, and saves
-data/golden_sky_layer1.safetensors. Its weights come from data/cache/ (not
-versioned, see tools/fetch_layer1.sh). Layer 1 has the PLE block: the n-gram
-hashing is the official Qwen4MoeTextNGramEmbedding.forward; only the table
-lookup is replaced by NGramRows, because the table has 160M rows (82 GB in FP32).
+Layers k >= 1 (--layers N runs layers 0..N-1) are the real
+Qwen4MoeTextDecoderLayer(config, layer_idx=k), each fed with the previous layer's
+output streams, with a fresh recurrent state; one layer is in memory at a time.
+Their weights come from the cache directory (--cache, default data/cache, not
+versioned): layer{k}.safetensors and experts_layer{k}.safetensors, plus
+ngram_layer{k}.safetensors for a layer with a PLE block (layer 1). Build the
+cache with tools/prepare_layer.py. Full-attention layers are refused (not
+implemented yet).
+The PLE n-gram hashing is the official Qwen4MoeTextNGramEmbedding.forward; only the
+table lookup is replaced by NGramRows, because the table has 160M rows (82 GB in FP32).
 `--print-ngram-specs` prints the extract.py specs for the rows the sequence needs.
 The layer_multipliers cannot be recomputed (config seed is null): they are
 loaded from the checkpoint.
+
+Golden files: `--golden-layers 0,1` chooses which layers are written (default: only
+the last one run), named by --out, a pattern with {k} (default
+data/golden_layer{k}.safetensors for the sequence 7,7 and
+data/golden_sky_layer{k}.safetensors otherwise). `--report-experts FILE` stops
+after the router of the last layer and writes its expert IDs (and which are
+missing from the cache) as JSON; nothing else is written.
+
+Usage examples:
+    tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --layers 3 --golden-layers 0,1,2
 
 Experts implementation: config._experts_implementation is None for a module used
 outside PreTrainedModel, so @use_experts_implementation falls back to the plain
@@ -108,17 +122,22 @@ def load_module(module, weights, prefix, loaded_apart):
     return module.eval()
 
 
-LAYER1 = "model.language_model.layers.1."
-PLE = LAYER1 + "ple.ple_embedding."
 CACHE = ROOT / "data/cache"
-SHARD_TABLE = PLE + "ngram_embedding.shard_{}.weight"
+
+
+def layer_prefix(k):
+    return f"model.language_model.layers.{k}."
+
+
+def ple_prefix(k):
+    return layer_prefix(k) + "ple.ple_embedding."
 
 
 class MissingNGramRows(Exception):
     """Raised by NGramRows with the extract.py specs that fetch the missing rows."""
 
-    def __init__(self, missing, specs):
-        self.missing, self.specs = missing, specs
+    def __init__(self, missing, specs, rows_per_shard):
+        self.missing, self.specs, self.rows_per_shard = missing, specs, rows_per_shard
         super().__init__(f"{len(missing)} n-gram rows missing")
 
 
@@ -127,15 +146,15 @@ class NGramRows(torch.nn.Module):
 
     The hashing (the official Qwen4MoeTextNGramEmbedding.forward) runs unchanged
     and calls this module with the global row indices `ngram_ids`; they are
-    recorded here. The rows come from data/cache/ngram_layer1.safetensors, which
+    recorded here. The rows come from CACHE/ngram_layer{k}.safetensors, which
     holds a few rows of each of the 128 shard tensors (transformers concatenates
     the shards along dim 0 in order, so global row r is row r % rows_per_shard of
     shard r // rows_per_shard). Rows that were not extracted raise MissingNGramRows.
     """
 
-    def __init__(self, rows_per_shard, path):
+    def __init__(self, rows_per_shard, path, layer_idx):
         super().__init__()
-        self.rows_per_shard = rows_per_shard
+        self.rows_per_shard, self.layer_idx = rows_per_shard, layer_idx
         # The reference reads `ngram_embedding.weight.device`; an empty CPU tensor answers it.
         self.weight = torch.empty(0)
         self.table = {}                                    # global row -> [128] FP32
@@ -157,9 +176,10 @@ class NGramRows(torch.nn.Module):
             by_shard = {}
             for r in wanted:
                 by_shard.setdefault(r // self.rows_per_shard, []).append(r % self.rows_per_shard)
-            specs = [SHARD_TABLE.format(s) + "=" + ",".join(map(str, rows))
+            table = ple_prefix(self.layer_idx) + "ngram_embedding.shard_{}.weight"
+            specs = [table.format(s) + "=" + ",".join(map(str, rows))
                      for s, rows in sorted(by_shard.items())]
-            raise MissingNGramRows(missing, specs)
+            raise MissingNGramRows(missing, specs, self.rows_per_shard)
         return torch.stack([torch.stack([self.table[r] for r in seq.tolist()])
                             for seq in ngram_ids.flatten(0, 1)]).unflatten(0, ngram_ids.shape[:2])
 
@@ -181,59 +201,71 @@ def build_layer(config, layer_idx):
     return layer
 
 
-def attach_ngram_rows(layer, config):
+def attach_ngram_rows(layer, config, layer_idx, cache):
     """Replace the meta table with NGramRows; returns it."""
     emb = layer.ple.ple_embedding
     total, dim = emb.ngram_embedding.weight.shape
     assert emb.ngram_embedding.weight.device.type == "meta" and dim == 128
     assert total % config.split_ngram_parts == 0
     rows_per_shard = total // config.split_ngram_parts
-    emb.ngram_embedding = NGramRows(rows_per_shard, CACHE / "ngram_layer1.safetensors")
+    emb.ngram_embedding = NGramRows(rows_per_shard, cache / f"ngram_layer{layer_idx}.safetensors", layer_idx)
     return emb.ngram_embedding
 
 
-def check_ngram_buffers(emb, weights):
+def check_ngram_buffers(emb, weights, layer_idx):
     """The head sizes/offsets computed by the module must equal the checkpoint's."""
     for name in ("ngram_heads_vocab_sizes", "ngram_heads_offsets"):
-        assert torch.equal(getattr(emb, name), weights[PLE + name]), name
+        assert torch.equal(getattr(emb, name), weights[ple_prefix(layer_idx) + name]), name
 
 
-def ngram_specs_message(error):
+def ngram_specs_message(error, layer_idx):
     return ("missing n-gram rows (global): " + ",".join(map(str, error.missing)) + "\n"
             "extract them with:\n  tools/.venv/bin/python -I tools/extract.py "
-            "data/cache/ngram_layer1.safetensors \\\n    " + " \\\n    ".join(error.specs))
+            f"data/cache/ngram_layer{layer_idx}.safetensors \\\n    " + " \\\n    ".join(error.specs))
 
 
-def print_ngram_specs(config, sequence):
-    """Runs only the official hashing (no weights but the checkpoint's multipliers)."""
+def ngram_specs(config, sequence, layer_idx, cache):
+    """Runs only the official hashing (no weights but the checkpoint's multipliers).
+
+    Returns (rows_per_shard, global rows, extract.py specs) of the rows the sequence needs.
+    """
     config.seed = 0
     real_embedding = torch.nn.Embedding
     torch.nn.Embedding = lambda *a, **k: real_embedding(*a, device="meta", **k)
+    ple_index = config.ple_layer_ids.index(layer_idx + 1)
     try:
-        emb = ref.Qwen4MoeTextNGramEmbedding(config, config.ple_embed_dim, 1,
-                                             config.ple_layer_ids.index(2))
+        emb = ref.Qwen4MoeTextNGramEmbedding(config, config.ple_embed_dim, layer_idx, ple_index)
     finally:
         torch.nn.Embedding = real_embedding
-    weights = load_file(CACHE / "layer1.safetensors")
-    check_ngram_buffers(emb, weights)
-    emb.layer_multipliers.copy_(weights[PLE + "layer_multipliers"])
+    weights = load_file(cache / f"layer{layer_idx}.safetensors")
+    check_ngram_buffers(emb, weights, layer_idx)
+    emb.layer_multipliers.copy_(weights[ple_prefix(layer_idx) + "layer_multipliers"])
     total = emb.ngram_embedding.weight.shape[0]
-    emb.ngram_embedding = NGramRows(total // config.split_ngram_parts, Path("/nonexistent"))
+    emb.ngram_embedding = NGramRows(total // config.split_ngram_parts, Path("/nonexistent"), layer_idx)
     try:
         emb(torch.tensor([sequence]), None)
     except MissingNGramRows as error:
-        print("shard rows:", emb.ngram_embedding.rows_per_shard)
-        print(ngram_specs_message(error))
+        return error.rows_per_shard, error.missing, error.specs
+    raise AssertionError("the n-gram lookup was not called")
 
 
-def load_layer1_weights():
-    """data/cache/layer1.safetensors: BF16 -> FP32, integer buffers stay I64."""
-    return {k: v.float() if v.is_floating_point() else v
-            for k, v in load_file(CACHE / "layer1.safetensors").items()}
+def load_layer_weights(cache, k):
+    """CACHE/layer{k}.safetensors: BF16 -> FP32, integer buffers stay I64."""
+    path = cache / f"layer{k}.safetensors"
+    if not path.exists():
+        raise SystemExit(f"{path} is missing: run tools/prepare_layer.py {k}")
+    return {n: v.float() if v.is_floating_point() else v for n, v in load_file(path).items()}
 
 
-def run_layer(config, layer_idx, layer, x, sequence, extracted, ids):
-    """Run one layer on x [1, seq, 8192] with the hooks; returns (golden, hooks)."""
+class StopAfterRouter(Exception):
+    """Raised by the experts pre-hook once the router report has been written."""
+
+
+def run_layer(config, layer_idx, layer, x, sequence, extracted, ids, report_path=None):
+    """Run one layer on x [1, seq, 8192] with the hooks; returns (golden, hooks).
+
+    With report_path: write the router's expert IDs as JSON and raise StopAfterRouter.
+    """
     # Intercept the arguments of the delta-rule kernel. forward() looks it up
     # by name in the module, so replacing that module attribute is enough.
     captured = {}
@@ -267,10 +299,13 @@ def run_layer(config, layer_idx, layer, x, sequence, extracted, ids):
         # extracted are uninitialized memory, so the outputs would be garbage.
         chosen = set(args[1].flatten().tolist())
         missing = sorted(chosen - extracted)
+        if report_path:
+            write_router_report(report_path, layer_idx, sequence, hooks, extracted)
+            raise StopAfterRouter
         if missing:
             raise SystemExit(f"the router chose experts {missing} that are not extracted "
-                             f"(layer {layer_idx}): re-run tools/extract.py with these IDs "
-                             f"(extracted: {sorted(extracted)})")
+                             f"(layer {layer_idx}): run tools/prepare_layer.py {layer_idx} "
+                             f"--force to extract them (extracted: {sorted(extracted)})")
 
     layer.mlp.experts.register_forward_pre_hook(check_experts)
     layer.mlp.experts.register_forward_hook(
@@ -413,14 +448,29 @@ def run_layer(config, layer_idx, layer, x, sequence, extracted, ids):
     return golden, hooks
 
 
+def router_margins(hooks):
+    """Per token (p8, p9): how robust is the top-8 choice? Margin = p8 - p9."""
+    ranked = hooks["router_logits"].softmax(-1).sort(descending=True, dim=-1).values
+    return [(ranked[i, 7].item(), ranked[i, 8].item()) for i in range(ranked.shape[0])]
+
+
 def print_margins(sequence, hooks):
-    # How robust is the top-8 choice? Margin between the 8th and 9th probability.
-    probs = hooks["router_logits"].softmax(-1)
-    ranked = probs.sort(descending=True, dim=-1).values
-    for i, token in enumerate(sequence):
-        margin = (ranked[i, 7] - ranked[i, 8]).item()
+    for i, (token, (p8, p9)) in enumerate(zip(sequence, router_margins(hooks))):
         print(f"token {i} ({token}) experts {hooks['expert_ids'][i].tolist()}  "
-              f"p8 {ranked[i, 7].item():.6f} p9 {ranked[i, 8].item():.6f} margin {margin:.3e}")
+              f"p8 {p8:.6f} p9 {p9:.6f} margin {p8 - p9:.3e}")
+
+
+def write_router_report(path, layer_idx, sequence, hooks, extracted):
+    ids = hooks["expert_ids"].tolist()
+    chosen = sorted({e for row in ids for e in row})
+    report = {
+        "layer": layer_idx, "sequence": sequence,
+        "expert_ids": chosen,                                # sorted union over the tokens
+        "missing": sorted(set(chosen) - extracted),
+        "per_token": [{"token": t, "experts": row, "p8": p8, "p9": p9, "margin": p8 - p9}
+                      for t, row, (p8, p9) in zip(sequence, ids, router_margins(hooks))],
+    }
+    Path(path).write_text(json.dumps(report, indent=1))
 
 
 def save_golden(golden, out, sequence):
@@ -431,79 +481,120 @@ def save_golden(golden, out, sequence):
     print("wrote", out.relative_to(ROOT))
 
 
+def load_config():
+    text_config = json.loads((ROOT / "data/config.json").read_text())["text_config"]
+    return Qwen4MoeTextConfig(**text_config)
+
+
+def parse_layer_list(text):
+    return [int(x) for x in text.split(",") if x]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tokens", default="7,7", help="comma-separated token IDs")
-    parser.add_argument("--out", default="data/golden_layer0.safetensors")
-    parser.add_argument("--layers", type=int, default=1, choices=(1, 2),
-                        help="1: layer 0 only; 2: also layer 1 (needs data/cache/)")
-    parser.add_argument("--out-layer1", default="data/golden_sky_layer1.safetensors")
+    parser.add_argument("--layers", type=int, default=1,
+                        help="run layers 0..N-1 in sequence (layers >= 1 need the cache)")
+    parser.add_argument("--cache", default=str(CACHE), help="directory with layer{k}*.safetensors")
+    parser.add_argument("--out", default=None,
+                        help="golden file name, with {k} for the layer (default: see the docstring)")
+    parser.add_argument("--golden-layers", type=parse_layer_list, default=None,
+                        help="layers whose golden file is written, e.g. 0,1 (default: the last)")
+    parser.add_argument("--report-experts", metavar="FILE", default=None,
+                        help="stop after the router of the last layer and write its expert IDs as JSON")
     parser.add_argument("--print-ngram-specs", action="store_true",
-                        help="print the extract.py specs of the layer 1 n-gram rows and exit")
+                        help="print the extract.py specs of the n-gram rows of the PLE layer and exit")
     args = parser.parse_args()
     sequence = [int(t) for t in args.tokens.split(",")]
+    cache = Path(args.cache)
+    if not cache.is_absolute():
+        cache = Path.cwd() / cache
     torch.manual_seed(0)  # weights not loaded stay random but reproducible
-    config = Qwen4MoeTextConfig(**json.loads((ROOT / "data/config.json").read_text())["text_config"])
+    config = load_config()
     if args.print_ngram_specs:
-        print_ngram_specs(config, sequence)
+        for k in [k for k in range(args.layers) if k + 1 in config.ple_layer_ids]:
+            rows_per_shard, _, specs = ngram_specs(config, sequence, k, cache)
+            print(f"layer {k} shard rows:", rows_per_shard)
+            print("\n".join(specs))
         return
-    weights = load_weights()
-
-    # The whole layer 0 is the real Qwen4MoeTextDecoderLayer, with the full
-    # config: 256 experts. Their tensors come from torch.empty (not touched).
-    config._experts_implementation = "eager"
-    layer = ref.Qwen4MoeTextDecoderLayer(config, layer_idx=0)
-    assert layer.mlp.experts.config._experts_implementation == "eager"
-    layer = load_module(layer, weights, LAYER, {n[len(LAYER):] for n in EXPERT_TENSORS})
-    extracted = load_experts(layer)
+    if not 1 <= args.layers <= config.num_hidden_layers:
+        raise SystemExit(f"--layers must be in 1..{config.num_hidden_layers}")
+    last = args.layers - 1
+    for k in range(args.layers):
+        if config.layer_types[k] != "linear_attention":
+            # transformers calls the (full-attention) layers 3, 7, ... "indexed_attention"
+            raise SystemExit(f"layer {k} is not linear attention (type {config.layer_types[k]}, "
+                             "full attention in the checkpoint): not implemented yet in the oracle")
+    golden_layers = [last] if args.golden_layers is None else args.golden_layers
+    assert all(0 <= k <= last for k in golden_layers), f"--golden-layers must be within 0..{last}"
+    out_pattern = args.out or ("data/golden_layer{k}.safetensors" if sequence == [7, 7]
+                               else "data/golden_sky_layer{k}.safetensors")
+    if "{k}" not in out_pattern and len(golden_layers) > 1:
+        raise SystemExit("--out needs a {k} to write more than one golden file")
+    if args.report_experts and golden_layers != [last]:
+        print("note: --report-experts stops after the router; no golden file is written")
 
     x = torch.stack([embedding_row(t) for t in sequence])[None]  # [batch=1, seq, 2048]
-    hyper = x.repeat(1, 1, config.hc_count)               # as in Qwen4MoeTextModel: 4 equal streams
-
-    golden, hooks = run_layer(config, 0, layer, hyper, sequence, extracted, None)
-    out = ROOT / args.out
-    save_golden(golden, out, sequence)
-    print_margins(sequence, hooks)
-    if args.layers < 2:
-        return
-
-    # Layer 1 on layer 0's streams, with a fresh state. Free layer 0 first.
-    layer1_input = hooks["layer_out"].detach().clone()    # [1, seq, 8192]
-    del layer, hooks, golden, weights
-    gc.collect()
-
-    weights = load_layer1_weights()
-    layer = build_layer(config, 1)
-    table = attach_ngram_rows(layer, config)
-    check_ngram_buffers(layer.ple.ple_embedding, weights)
-    # `layer_multipliers` comes from the checkpoint (config seed is null).
-    experts = {LAYER1 + "mlp.experts." + n for n in ("gate_up_proj", "down_proj")}
-    layer = load_module(layer, weights, LAYER1, {n[len(LAYER1):] for n in experts})
-    assert torch.equal(layer.ple.ple_embedding.layer_multipliers, weights[PLE + "layer_multipliers"])
-    experts_path = CACHE / "experts_layer1.safetensors"
-    if not experts_path.exists():
-        # Phase 1: no experts yet. Run the router only, to learn which IDs are needed.
-        extracted = set()
-    else:
-        extracted = load_experts(layer, experts_path, sorted(experts))
+    streams = x.repeat(1, 1, config.hc_count)             # as in Qwen4MoeTextModel: 4 equal streams
     ids = torch.tensor([sequence])                        # [batch, seq] int64, as Qwen4MoeTextModel passes
-    try:
-        golden, hooks = run_layer(config, 1, layer, layer1_input, sequence, extracted, ids)
-    except MissingNGramRows as error:
-        raise SystemExit(ngram_specs_message(error))
-    except SystemExit as error:
-        raise SystemExit(f"{error}\nextract with: tools/extract.py data/cache/experts_layer1.safetensors "
-                         f"{LAYER1}mlp.experts.gate_up_proj=IDS {LAYER1}mlp.experts.down_proj=IDS "
-                         "(IDS: the union of extracted and missing, comma-separated)")
-    out = ROOT / args.out_layer1
-    save_golden(golden, out, sequence)
-    print_margins(sequence, hooks)
-    rows = golden["ngram_rows"]
-    shard = table.rows_per_shard
-    print("n-gram rows per shard:", shard, " distinct rows:", len(set(rows.flatten().tolist())))
-    for i, token in enumerate(sequence):
-        print(f"token {i} ({token}) rows (shard:local):",
-              " ".join(f"{r // shard}:{r % shard}" for r in rows[i].tolist()))
+    for k in range(args.layers):
+        is_last = k == last
+        report = args.report_experts if is_last else None
+        if k == 0:
+            # The whole layer 0 is the real Qwen4MoeTextDecoderLayer, with the full
+            # config: 256 experts. Their tensors come from torch.empty (not touched).
+            weights = load_weights()
+            config._experts_implementation = "eager"
+            layer = ref.Qwen4MoeTextDecoderLayer(config, layer_idx=0)
+            assert layer.mlp.experts.config._experts_implementation == "eager"
+            prefix = layer_prefix(0)
+            layer = load_module(layer, weights, prefix, {n[len(prefix):] for n in EXPERT_TENSORS})
+            extracted = load_experts(layer)
+            layer_ids = None
+        else:
+            prefix = layer_prefix(k)
+            weights = load_layer_weights(cache, k)
+            layer = build_layer(config, k)
+            table = None
+            if layer.ple is not None:
+                table = attach_ngram_rows(layer, config, k, cache)
+                check_ngram_buffers(layer.ple.ple_embedding, weights, k)
+            experts = {prefix + "mlp.experts." + n for n in ("gate_up_proj", "down_proj")}
+            layer = load_module(layer, weights, prefix, {n[len(prefix):] for n in experts})
+            if layer.ple is not None:
+                # `layer_multipliers` comes from the checkpoint (config seed is null).
+                assert torch.equal(layer.ple.ple_embedding.layer_multipliers,
+                                   weights[ple_prefix(k) + "layer_multipliers"])
+            experts_path = cache / f"experts_layer{k}.safetensors"
+            if experts_path.exists():
+                extracted = load_experts(layer, experts_path, sorted(experts))
+            elif report:
+                extracted = set()                         # only the router runs
+            else:
+                raise SystemExit(f"{experts_path} is missing: run tools/prepare_layer.py {k}")
+            layer_ids = ids
+        try:
+            golden, hooks = run_layer(config, k, layer, streams, sequence, extracted, layer_ids, report)
+        except StopAfterRouter:
+            print(f"wrote {report} (router of layer {k})")
+            return
+        except MissingNGramRows as error:
+            raise SystemExit(ngram_specs_message(error, k))
+        print(f"layer {k}:")
+        print_margins(sequence, hooks)
+        if k in golden_layers:
+            out = ROOT / out_pattern.format(k=k)
+            save_golden(golden, out, sequence)
+        if k > 0 and layer.ple is not None:
+            rows = golden["ngram_rows"]
+            shard = table.rows_per_shard
+            print("n-gram rows per shard:", shard, " distinct rows:", len(set(rows.flatten().tolist())))
+            for i, token in enumerate(sequence):
+                print(f"token {i} ({token}) rows (shard:local):",
+                      " ".join(f"{r // shard}:{r % shard}" for r in rows[i].tolist()))
+        streams = hooks["layer_out"].detach().clone()     # [1, seq, 8192]
+        del layer, hooks, golden, weights
+        gc.collect()
 
 
 if __name__ == "__main__":

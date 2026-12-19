@@ -36,7 +36,7 @@ impl WeightSource {
         .iter()
         .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
         .collect::<Result<Vec<_>>>()?;
-        // The layer 1 extracts are not versioned (see tools/fetch_layer1.sh):
+        // The layer 1 extracts are not versioned (see tools/prepare_layer.py):
         // without them layer 0 still works.
         for name in ["layer1", "ngram_layer1", "experts_layer1"] {
             let path = data.join("cache").join(format!("{name}.safetensors"));
