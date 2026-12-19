@@ -65,6 +65,57 @@ flowchart TD
     sum --> ns(["ple_streams [8192]: ingresso di attn_hyper"])
 ```
 
+### Come visualizzare mentalmente `ple_step`
+
+`ple_step` può essere pensato graficamente in quattro fasi: **Estrazione Lessicale**, **Gating Multi-Stream**, **Memoria Convolutiva Temporale** e **Iniezione Residua**.
+
+```mermaid
+flowchart TD
+    subgraph F1 ["1. Estrazione lessicale (Look-up sparso Bigrammi + Trigrammi)"]
+        tok["Contesto token [t, t-1, t-2]"]
+        tok --> h2["Hash bigramma (teste 0..7)<br/>(t · m0) ⊕ (t-1 · m1)"]
+        tok --> h3["Hash trigramma (teste 8..15)<br/>bigram ⊕ (t-2 · m2)"]
+        h2 -->|"8 indici mod size[h]"| r1["8 righe da [128] float"]
+        h3 -->|"8 indici mod size[h]"| r2["8 righe da [128] float"]
+        r1 & r2 -->|"concatenazione"| emb["embedding [2048]"]
+    end
+
+    subgraph F2 ["2. Gating multi-stream e broadcast"]
+        emb --> vp["value_proj [2048, 2048]"] --> val["value [2048]<br/>(feature lessicali condivise)"]
+        emb --> kp["key_proj [8192, 2048]"] --> key["key [4 × 2048]"]
+        str_in(["streams [8192]"]) --> nq["norm_query"] --> qry["query [4 × 2048]"]
+        key & qry --> dot["key · query / √2048<br/>signed_sqrt_gate"] --> gate["gate [4]<br/>(uno scalare per stream)"]
+        val & gate --> bc["Broadcast pesato:<br/>gated[s] = gate[s] · value"] --> gated["gated [8192 = 4 × 2048]"]
+    end
+
+    subgraph F3 ["3. Convoluzione 1D depthwise dilatata (Pettine temporale)"]
+        gated --> nc["norm_conv"] --> cin["conv_input [8192]"]
+        cin --> fifo[("history (FIFO 9 passi)<br/>campiona t, t-3, t-6, t-9")]
+        fifo --> dconv["dilated_conv_step + SiLU<br/>8192 filtri 1D indipendenti da 4 tap"]
+        dconv --> cvout["conv [8192]"]
+    end
+
+    subgraph F4 ["4. Somma e uscita"]
+        gated & cvout --> add["ple_out = gated + conv [8192]"]
+        str_in & add --> sum["streams + ple_out"]
+        sum --> out(["ple_streams [8192]: ingresso di attn_hyper"])
+    end
+```
+
+#### Dettagli chiave sulle dimensioni e logica interna
+
+- **Bigrammi e Trigrammi (16 teste)**:
+  - Le 16 teste di hash sono divise a metà: le **teste 0..7** calcolano l'hash del **bigramma** $(t \cdot m_0) \oplus (t-1 \cdot m_1)$, mentre le **teste 8..15** calcolano l'hash del **trigramma** $(t \cdot m_0) \oplus (t-1 \cdot m_1) \oplus (t-2 \cdot m_2)$.
+  - Ciascuna delle 16 teste produce una riga globale $r = \text{offsets}[h] + (\text{hash} \bmod \text{sizes}[h])$.
+  - Dalla tabella n-gram (41 GB, mai interamente caricata) vengono lette on-demand solo queste 16 righe da 128 float, che concatenate danno l'`embedding` da **2048** float ($16 \times 128$).
+- **Asimmetria tra Key (8192) e Value (2048)**:
+  - `key` ha dimensione $8192 = 4 \times 2048$ perché ciascuno dei 4 stream residui ha la propria chiave e calcola un'affinità indipendente (`gate[s]`, scalare) con la propria `query`.
+  - `value` ha dimensione $2048$: le feature n-gram estratte sono uniche, ma vengono iniettate nei 4 stream pesate dai rispettivi 4 gate (`gated.extend(value.iter().map(|v| g * v))`), producendo un vettore finale di $4 \times 2048 = 8192$.
+- **Convoluzione dilatata depthwise (32.768 pesi)**:
+  - Il kernel è 4 con dilatazione 3: campiona il passo corrente $t$ e i passi passati $t-3$, $t-6$, $t-9$.
+  - La coda `history` mantiene esattamente $keep = (4 - 1) \times 3 = 9$ passi temporali.
+  - La convoluzione è *depthwise*: il tensore dei pesi ha forma $[8192, 1, 4]$ ($32\,768$ float totali). `weights.chunks_exact(4)` produce 8192 blocchi da 4 pesi (uno per canale).
+
 ## Hyper connection: hyper_mix, injection_weights, reinject (src/hyper_connection.rs)
 
 Stesse funzioni per `attn_hyper` e `mlp_hyper`, cambiano solo i pesi
