@@ -28,7 +28,10 @@ output streams, with a fresh recurrent state; one layer is in memory at a time.
 Their weights come from the cache directory (--cache, default data/cache, not
 versioned): layer{k}.safetensors and experts_layer{k}.safetensors, plus
 ngram_layer{k}.safetensors for a layer with a PLE block (layer 1). Build the
-cache with tools/prepare_layer.py. Full-attention layers (config calls them
+cache with tools/prepare_layer.py. The embedding rows, the routed experts and the n-gram rows
+may be split across several files: a sequence other than the sky prompt adds files named
+embedding.TAG, experts_layer{k}.TAG, ngram_layer{k}.TAG with only what the older files lack
+(TAG = sequence_tag(), see tools/prepare_layer.py --tokens). Full-attention layers (config calls them
 "indexed_attention": 3, 7, ...) are supported too: they get the position embeddings of
 Qwen4MoeTextRotaryEmbedding and the mask of create_compression_mask, built as
 Qwen4MoeTextModel.forward does for a forward without cache or padding, and run the
@@ -63,6 +66,7 @@ It is set to "eager" explicitly below, and the oracle asserts it.
 """
 import argparse
 import gc
+import hashlib
 import json
 import importlib.util
 import math
@@ -82,14 +86,43 @@ EMBEDDING = "model.language_model.embed_tokens.weight"
 EXPERT_TENSORS = (LAYER + "mlp.experts.gate_up_proj", LAYER + "mlp.experts.down_proj")
 
 
-def embedding_row(token):
-    """Embedding of one token ID, from data/embedding.safetensors."""
-    with safe_open(ROOT / "data/embedding.safetensors", "pt") as f:
-        ids = json.loads(f.metadata()["rows:" + EMBEDDING])
-        if token not in ids:
-            raise SystemExit(f"token {token} not available: {ids} are the only extracted IDs "
-                             "(see tools/extract.py NAME=I,J,K)")
-        return f.get_tensor(EMBEDDING)[ids.index(token)].float()
+def sequence_tag(sequence):
+    """Short name of a token sequence: first 8 hex digits of the SHA-1 of "A,B,C".
+
+    Files with the extracts of a sequence other than the default one carry it:
+    experts_layer{k}.{tag}.safetensors, golden_{tag}_layer{k}.safetensors, ...
+    """
+    return hashlib.sha1(",".join(map(str, sequence)).encode()).hexdigest()[:8]
+
+
+def cache_files(cache, stem):
+    """CACHE/{stem}.safetensors (if any), then CACHE/{stem}.{tag}.safetensors in name order.
+
+    Partial tensors (rows: metadata) may be split across these files. The exact
+    pattern matters: "experts_layer1.*" does not match experts_layer10.safetensors,
+    while a prefix glob "experts_layer1*" would.
+    """
+    plain = cache / f"{stem}.safetensors"
+    return ([plain] if plain.exists() else []) + sorted(cache.glob(f"{stem}.*.safetensors"))
+
+
+def read_rows_metadata(f, name):
+    """The original indices of the slices of the partial tensor `name` of an open file."""
+    return json.loads(f.metadata()["rows:" + name])
+
+
+def embedding_row(token, cache=None):
+    """Embedding of one token ID: data/embedding.safetensors, then CACHE/embedding.{tag}.safetensors."""
+    files = [ROOT / "data/embedding.safetensors"] + cache_files(cache or CACHE, "embedding")
+    available = set()
+    for path in files:
+        with safe_open(path, "pt") as f:
+            ids = read_rows_metadata(f, EMBEDDING)
+            if token in ids:
+                return f.get_tensor(EMBEDDING)[ids.index(token)].float()
+            available.update(ids)
+    raise SystemExit(f"token {token} not available: {sorted(available)} are the only extracted IDs "
+                     "(tools/prepare_layer.py --tokens ... extracts the missing ones)")
 
 
 def load_weights():
@@ -103,24 +136,36 @@ def load_weights():
     return {k: v.float() for k, v in weights.items()}
 
 
-def load_experts(layer, path=ROOT / "data/moe_experts.safetensors", expert_tensors=EXPERT_TENSORS):
+def expert_files(layer_idx, cache):
+    """The files that hold routed experts of a layer. Layer 0: data/moe_experts.safetensors
+    (also has the shared expert) plus CACHE/experts_layer0.{tag}.safetensors; layers >= 1:
+    CACHE/experts_layer{k}.safetensors plus CACHE/experts_layer{k}.{tag}.safetensors."""
+    base = [ROOT / "data/moe_experts.safetensors"] if layer_idx == 0 else []
+    return base + cache_files(cache, f"experts_layer{layer_idx}")
+
+
+def load_experts(layer, paths=(ROOT / "data/moe_experts.safetensors",), expert_tensors=EXPERT_TENSORS):
     """Copy the extracted experts into their original indices of the 256-expert tensors.
 
-    Returns the set of extracted expert IDs. The other slices stay uninitialized
-    (never touched): the caller must check that the router only picks extracted ones.
+    The experts may be split across several files (`paths`). Returns the set of
+    extracted expert IDs. The other slices stay uninitialized (never touched): the
+    caller must check that the router only picks extracted ones.
     """
-    available = None
-    with safe_open(path, "pt") as f:
-        for name in expert_tensors:
-            ids = json.loads(f.metadata()["rows:" + name])
-            assert available is None or available == ids, "gate_up_proj and down_proj rows differ"
-            available = ids
-            param = getattr(layer.mlp.experts, name.rsplit(".", 1)[1])
-            slices = f.get_tensor(name)                    # [k, ...] BF16
-            assert slices.shape[1:] == param.shape[1:], (name, slices.shape, param.shape)
-            for row, expert in enumerate(ids):
-                param.data[expert] = slices[row].float()   # BF16 -> FP32 without loss
-    return set(available)
+    available = set()
+    for path in paths:
+        file_ids = None
+        with safe_open(path, "pt") as f:
+            for name in expert_tensors:
+                ids = read_rows_metadata(f, name)
+                assert file_ids is None or file_ids == ids, "gate_up_proj and down_proj rows differ"
+                file_ids = ids
+                param = getattr(layer.mlp.experts, name.rsplit(".", 1)[1])
+                slices = f.get_tensor(name)                    # [k, ...] BF16
+                assert slices.shape[1:] == param.shape[1:], (name, slices.shape, param.shape)
+                for row, expert in enumerate(ids):
+                    param.data[expert] = slices[row].float()   # BF16 -> FP32 without loss
+        available.update(file_ids)
+    return available
 
 
 def load_module(module, weights, prefix, loaded_apart):
@@ -159,24 +204,24 @@ class NGramRows(torch.nn.Module):
 
     The hashing (the official Qwen4MoeTextNGramEmbedding.forward) runs unchanged
     and calls this module with the global row indices `ngram_ids`; they are
-    recorded here. The rows come from CACHE/ngram_layer{k}.safetensors, which
-    holds a few rows of each of the 128 shard tensors (transformers concatenates
+    recorded here. The rows come from CACHE/ngram_layer{k}[.tag].safetensors, which
+    hold a few rows of each of the 128 shard tensors (transformers concatenates
     the shards along dim 0 in order, so global row r is row r % rows_per_shard of
     shard r // rows_per_shard). Rows that were not extracted raise MissingNGramRows.
     """
 
-    def __init__(self, rows_per_shard, path, layer_idx):
+    def __init__(self, rows_per_shard, paths, layer_idx):
         super().__init__()
         self.rows_per_shard, self.layer_idx = rows_per_shard, layer_idx
         # The reference reads `ngram_embedding.weight.device`; an empty CPU tensor answers it.
         self.weight = torch.empty(0)
         self.table = {}                                    # global row -> [128] FP32
         self.recorded = []
-        if path.exists():
+        for path in paths:
             with safe_open(path, "pt") as f:
                 for name in f.keys():
                     shard = int(name.rsplit(".shard_", 1)[1].split(".")[0])
-                    local = json.loads(f.metadata()["rows:" + name])
+                    local = read_rows_metadata(f, name)
                     data = f.get_tensor(name)              # BF16 [k, 128]
                     for i, row in enumerate(local):
                         self.table[shard * rows_per_shard + row] = data[i].float()
@@ -187,7 +232,7 @@ class NGramRows(torch.nn.Module):
         missing = [r for r in wanted if r not in self.table]
         if missing:
             by_shard = {}
-            for r in wanted:
+            for r in missing:                              # only what no file has
                 by_shard.setdefault(r // self.rows_per_shard, []).append(r % self.rows_per_shard)
             table = ple_prefix(self.layer_idx) + "ngram_embedding.shard_{}.weight"
             specs = [table.format(s) + "=" + ",".join(map(str, rows))
@@ -221,7 +266,7 @@ def attach_ngram_rows(layer, config, layer_idx, cache):
     assert emb.ngram_embedding.weight.device.type == "meta" and dim == 128
     assert total % config.split_ngram_parts == 0
     rows_per_shard = total // config.split_ngram_parts
-    emb.ngram_embedding = NGramRows(rows_per_shard, cache / f"ngram_layer{layer_idx}.safetensors", layer_idx)
+    emb.ngram_embedding = NGramRows(rows_per_shard, cache_files(cache, f"ngram_layer{layer_idx}"), layer_idx)
     return emb.ngram_embedding
 
 
@@ -231,16 +276,18 @@ def check_ngram_buffers(emb, weights, layer_idx):
         assert torch.equal(getattr(emb, name), weights[ple_prefix(layer_idx) + name]), name
 
 
-def ngram_specs_message(error, layer_idx):
+def ngram_specs_message(error, layer_idx, sequence):
     return ("missing n-gram rows (global): " + ",".join(map(str, error.missing)) + "\n"
-            "extract them with:\n  tools/.venv/bin/python -I tools/extract.py "
-            f"data/cache/ngram_layer{layer_idx}.safetensors \\\n    " + " \\\n    ".join(error.specs))
+            "tools/prepare_layer.py --tokens ... extracts them; by hand:\n  tools/.venv/bin/python -I "
+            f"tools/extract.py data/cache/ngram_layer{layer_idx}.{sequence_tag(sequence)}.safetensors \\\n    "
+            + " \\\n    ".join(error.specs))
 
 
-def ngram_specs(config, sequence, layer_idx, cache):
+def ngram_specs(config, sequence, layer_idx, cache, known=()):
     """Runs only the official hashing (no weights but the checkpoint's multipliers).
 
-    Returns (rows_per_shard, global rows, extract.py specs) of the rows the sequence needs.
+    Returns (rows_per_shard, global rows, extract.py specs) of the rows the sequence needs
+    that the files `known` (n-gram files, default none) do not have: empty if there are none.
     """
     config.seed = 0
     real_embedding = torch.nn.Embedding
@@ -254,12 +301,14 @@ def ngram_specs(config, sequence, layer_idx, cache):
     check_ngram_buffers(emb, weights, layer_idx)
     emb.layer_multipliers.copy_(weights[ple_prefix(layer_idx) + "layer_multipliers"])
     total = emb.ngram_embedding.weight.shape[0]
-    emb.ngram_embedding = NGramRows(total // config.split_ngram_parts, Path("/nonexistent"), layer_idx)
+    rows_per_shard = total // config.split_ngram_parts
+    emb.ngram_embedding = NGramRows(rows_per_shard, known, layer_idx)
     try:
         emb(torch.tensor([sequence]), None)
     except MissingNGramRows as error:
         return error.rows_per_shard, error.missing, error.specs
-    raise AssertionError("the n-gram lookup was not called")
+    assert emb.ngram_embedding.recorded, "the n-gram lookup was not called"
+    return rows_per_shard, [], []
 
 
 def load_layer_weights(cache, k):
@@ -321,8 +370,8 @@ def run_layer(config, layer_idx, layer, x, sequence, extracted, ids, report_path
             raise StopAfterRouter
         if missing:
             raise SystemExit(f"the router chose experts {missing} that are not extracted "
-                             f"(layer {layer_idx}): run tools/prepare_layer.py {layer_idx} "
-                             f"--force to extract them (extracted: {sorted(extracted)})")
+                             f"(layer {layer_idx}): run tools/prepare_layer.py {layer_idx} --tokens "
+                             f"{','.join(map(str, sequence))} to extract them (extracted: {sorted(extracted)})")
 
     layer.mlp.experts.register_forward_pre_hook(check_experts)
     layer.mlp.experts.register_forward_hook(
@@ -702,7 +751,7 @@ def run_head(config, streams, sequence, cache, out):
         print(f"  margin top1 - top2: {(top_logits[pos, 0] - top_logits[pos, 1]).item():.4f}")
     next_id = top_ids[-1, 0].item()
     print(f"next token after {sequence}: id {next_id} {decode_token(encoding, next_id)!r}"
-          f"  (' blue' = 6105: {'yes' if next_id == 6105 else 'NO'})")
+          + (f"  (' blue' = 6105: {'yes' if next_id == 6105 else 'NO'})" if sequence == [1719, 12515, 369] else ""))
     print(f"peak RSS: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.0f} MB")
 
 
@@ -751,7 +800,8 @@ def main():
     config._attn_implementation = "eager"   # plain matmul/softmax attention
     if args.print_ngram_specs:
         for k in [k for k in range(args.layers) if k + 1 in config.ple_layer_ids]:
-            rows_per_shard, _, specs = ngram_specs(config, sequence, k, cache)
+            rows_per_shard, _, specs = ngram_specs(config, sequence, k, cache,
+                                                   cache_files(cache, f"ngram_layer{k}"))
             print(f"layer {k} shard rows:", rows_per_shard)
             print("\n".join(specs))
         return
@@ -769,7 +819,7 @@ def main():
     if args.report_experts and golden_layers != [last]:
         print("note: --report-experts stops after the router; no golden file is written")
 
-    x = torch.stack([embedding_row(t) for t in sequence])[None]  # [batch=1, seq, 2048]
+    x = torch.stack([embedding_row(t, cache) for t in sequence])[None]  # [batch=1, seq, 2048]
     streams = x.repeat(1, 1, config.hc_count)             # as in Qwen4MoeTextModel: 4 equal streams
     ids = torch.tensor([sequence])                        # [batch, seq] int64, as Qwen4MoeTextModel passes
     for k in range(args.layers):
@@ -784,7 +834,7 @@ def main():
             assert layer.mlp.experts.config._experts_implementation == "eager"
             prefix = layer_prefix(0)
             layer = load_module(layer, weights, prefix, {n[len(prefix):] for n in EXPERT_TENSORS})
-            extracted = load_experts(layer)
+            extracted = load_experts(layer, expert_files(0, cache))
             layer_ids = None
         else:
             prefix = layer_prefix(k)
@@ -800,13 +850,13 @@ def main():
                 # `layer_multipliers` comes from the checkpoint (config seed is null).
                 assert torch.equal(layer.ple.ple_embedding.layer_multipliers,
                                    weights[ple_prefix(k) + "layer_multipliers"])
-            experts_path = cache / f"experts_layer{k}.safetensors"
-            if experts_path.exists():
-                extracted = load_experts(layer, experts_path, sorted(experts))
+            experts_paths = expert_files(k, cache)
+            if experts_paths:
+                extracted = load_experts(layer, experts_paths, sorted(experts))
             elif report:
                 extracted = set()                         # only the router runs
             else:
-                raise SystemExit(f"{experts_path} is missing: run tools/prepare_layer.py {k}")
+                raise SystemExit(f"{cache / f'experts_layer{k}.safetensors'} is missing: run tools/prepare_layer.py {k}")
             layer_ids = ids
         try:
             golden, hooks = run_layer(config, k, layer, streams, sequence, extracted, layer_ids, report)
@@ -814,7 +864,7 @@ def main():
             print(f"wrote {report} (router of layer {k})")
             return
         except MissingNGramRows as error:
-            raise SystemExit(ngram_specs_message(error, k))
+            raise SystemExit(ngram_specs_message(error, k, sequence))
         print(f"layer {k}:")
         print_margins(sequence, hooks)
         if k in golden_layers:

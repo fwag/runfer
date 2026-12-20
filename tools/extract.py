@@ -67,10 +67,13 @@ def weight_map():
     return json.loads(fetch("model.safetensors.index.json"))["weight_map"]
 
 
-def extract(output, specs, weights=None):
-    """Write the tensors named by `specs` (NAME or NAME=I,J,K) into the safetensors `output`."""
+def extract(output, specs, weights=None, metadata=None):
+    """Write the tensors named by `specs` (NAME or NAME=I,J,K) into the safetensors `output`.
+
+    `metadata` (str -> str) is stored in the header next to the rows: lists, e.g. the token sequence."""
     weights = weights or weight_map()
-    headers, tensors, metadata = {}, [], {}
+    headers, tensors = {}, []
+    metadata = dict(metadata or {})
     for spec in specs:
         name, _, rows = spec.partition("=")
         shard = weights[name]

@@ -3,14 +3,14 @@
 
 use crate::safetensors::Shard;
 use crate::Result;
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
 
 const EMBED_TOKENS: &str = "model.language_model.embed_tokens.weight";
 
 pub enum WeightSource {
-    /// The extracts in data/ and every file of the optional data/cache/: a few
-    /// tensors and some embedding rows.
+    /// The extracts in data/ and every weight file of the optional data/cache/:
+    /// a few tensors, some embedding rows, some experts.
     Extracts(Vec<Shard>),
     /// A full checkpoint: the index says which shard holds each tensor.
     /// Shards are opened the first time they are needed.
@@ -36,10 +36,11 @@ impl WeightSource {
         .iter()
         .map(|name| Shard::open(&data.join(format!("{name}.safetensors"))))
         .collect::<Result<Vec<_>>>()?;
-        // Every safetensors file in data/cache/ (not versioned, written by
-        // tools/prepare_layer.py: layer{k}, experts_layer{k}, ngram_layer{k}),
-        // in file name order. A new layer needs no code change, and without
-        // the directory layer 0 still works.
+        // Every weight file in data/cache/ (not versioned, written by
+        // tools/prepare_layer.py: layer{k}, experts_layer{k}[.TAG], ngram_layer{k}[.TAG],
+        // embedding.TAG), in file name order. A new layer needs no code change, and
+        // without the directory layer 0 still works. The golden_* files (oracle
+        // outputs for the tests) live there too but are not weights: skipped.
         let cache = data.join("cache");
         if cache.is_dir() {
             let mut paths = Vec::new();
@@ -47,7 +48,10 @@ impl WeightSource {
                 std::fs::read_dir(&cache).map_err(|e| format!("{}: {e}", cache.display()))?
             {
                 let path = entry?.path();
-                if path.extension().is_some_and(|e| e == "safetensors") {
+                let is_golden = path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("golden_"));
+                if path.extension().is_some_and(|e| e == "safetensors") && !is_golden {
                     paths.push(path);
                 }
             }
@@ -56,14 +60,25 @@ impl WeightSource {
                 files.push(Shard::open(&path)?);
             }
         }
-        // Tensor names contain the layer index, so they are unique across
-        // files: a duplicate means a stray or stale file.
-        let mut seen = HashSet::new();
+        Self::from_files(files)
+    }
+
+    /// Builds the source from open files. The same tensor may be in several
+    /// files only if it is partial everywhere (`rows:NAME` metadata): the
+    /// extracts of a new sequence hold just the rows the older files lack.
+    /// Anything else is a stray or stale file.
+    fn from_files(files: Vec<Shard>) -> Result<Self> {
+        // name -> is it partial in the files seen so far?
+        let mut seen: HashMap<String, bool> = HashMap::new();
         for file in &files {
             for name in file.tensor_names() {
-                if !seen.insert(name.to_string()) {
-                    return Err(format!("{name} is in more than one extract file").into());
+                let partial = file.metadata(&format!("rows:{name}")).is_some();
+                if let Some(&before) = seen.get(name) {
+                    if !(partial && before) {
+                        return Err(format!("{name} is in more than one extract file").into());
+                    }
                 }
+                seen.insert(name.to_string(), partial);
             }
         }
         Ok(Self::Extracts(files))
@@ -129,10 +144,13 @@ impl WeightSource {
     /// One slice along dimension 0 of `name` (a row of the embedding table, one
     /// expert of a 3D expert tensor), by its ORIGINAL index in the checkpoint.
     /// The extracts keep only some slices and list their original indices in the
-    /// `rows:NAME` metadata. Checks that the slice has the expected shape.
+    /// `rows:NAME` metadata; several files may each hold part of them. Checks that the slice has the expected shape.
     pub fn slice(&mut self, name: &str, index: usize, shape: &[usize]) -> Result<Vec<f32>> {
         let t = match self {
             Self::Extracts(files) => {
+                // The rows of `name` may be split across several files (the
+                // base extracts, then those of other sequences): the first
+                // file that lists the index serves it.
                 let key = format!("rows:{name}");
                 let mut available = Vec::new();
                 let mut found = None;
@@ -141,12 +159,14 @@ impl WeightSource {
                         continue;
                     };
                     let ids: Vec<usize> = serde_json::from_str(text)?;
-                    match ids.iter().position(|id| *id == index) {
-                        Some(position) => found = Some((n, position)),
-                        None => available.extend(ids),
+                    if found.is_none() {
+                        found = ids.iter().position(|id| *id == index).map(|p| (n, p));
                     }
+                    available.extend(ids);
                 }
                 let Some((n, position)) = found else {
+                    available.sort_unstable();
+                    available.dedup();
                     return Err(format!(
                         "{name}: index {index} is not in the extracts, available IDs: {available:?}"
                     )
@@ -192,5 +212,79 @@ impl WeightSource {
     /// The row of the embedding table for `token`.
     pub fn embedding(&mut self, token: usize, width: usize) -> Result<Vec<f32>> {
         self.slice(EMBED_TOKENS, token, &[width])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes a safetensors file under target/scratch with one F32 tensor
+    /// `name` of shape [rows.len(), 2], whose row i is [id, id + 0.5] for the
+    /// i-th original index in `rows`; `partial` adds the `rows:NAME` metadata.
+    fn write_file(file: &str, name: &str, rows: &[usize], partial: bool) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let metadata = if partial {
+            format!(r#","__metadata__":{{"rows:{name}":"{rows:?}"}}"#)
+        } else {
+            String::new()
+        };
+        let header = format!(
+            r#"{{"{name}":{{"dtype":"F32","shape":[{},2],"data_offsets":[0,{}]}}{metadata}}}"#,
+            rows.len(),
+            rows.len() * 8
+        );
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        for &id in rows {
+            bytes.extend((id as f32).to_le_bytes());
+            bytes.extend((id as f32 + 0.5).to_le_bytes());
+        }
+        let path = dir.join(format!("weights_test_{}_{file}.st", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn source(test: &str, files: &[(&str, &[usize], bool)]) -> Result<WeightSource> {
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|(file, rows, partial)| write_file(&format!("{test}_{file}"), "t", rows, *partial))
+            .collect();
+        let shards = paths.iter().map(|p| Shard::open(p)).collect::<Result<_>>();
+        for p in &paths {
+            std::fs::remove_file(p).unwrap(); // the open files stay readable
+        }
+        WeightSource::from_files(shards?)
+    }
+
+    #[test]
+    fn a_partial_tensor_can_be_split_across_files() {
+        // Base file with rows 7 and 20; a second file with 3 and 20 (20 twice: the first wins).
+        let mut src = source("split", &[("a", &[7, 20], true), ("b", &[3, 20], true)]).unwrap();
+        assert_eq!(src.slice("t", 7, &[2]).unwrap(), [7.0, 7.5]);
+        assert_eq!(src.slice("t", 3, &[2]).unwrap(), [3.0, 3.5]);
+        assert_eq!(src.slice("t", 20, &[2]).unwrap(), [20.0, 20.5]);
+        // A missing index lists the indices of every file, sorted, without repeats.
+        let err = src.slice("t", 5, &[2]).unwrap_err().to_string();
+        assert!(err.contains("available IDs: [3, 7, 20]"), "{err}");
+        // Partial tensors cannot be read by rows, whichever file they are in.
+        assert!(src
+            .rows("t", 0, 1, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("partial"));
+    }
+
+    #[test]
+    fn a_whole_tensor_in_two_files_is_an_error() {
+        for files in [
+            [("a", &[0, 1][..], false), ("b", &[0, 1][..], false)],
+            [("a", &[0, 1][..], true), ("b", &[0, 1][..], false)],
+            [("a", &[0, 1][..], false), ("b", &[2][..], true)],
+        ] {
+            let err = source("dup", &files).err().unwrap().to_string();
+            assert!(err.contains("t is in more than one extract file"), "{err}");
+        }
     }
 }

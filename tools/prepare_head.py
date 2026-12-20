@@ -1,7 +1,7 @@
 """Prepare the data of the model head (final hyper-connection mixer + lm_head): cache extracts and golden file.
 
 Usage:
-    tools/.venv/bin/python -I tools/prepare_head.py [--cache DIR] [--force]
+    tools/.venv/bin/python -I tools/prepare_head.py [--tokens A,B,C] [--cache DIR] [--force]
 
 Steps (each is skipped when its output exists, unless --force):
   a. CACHE/head.safetensors: the 3 tensors of model.language_model.hyper_connection_mixer.*;
@@ -9,6 +9,8 @@ Steps (each is skipped when its output exists, unless --force):
   c. data/golden_sky_head.safetensors, from an oracle run over all 40 layers
      (tools/reference.py --layers 40 --head). The same run rewrites the golden of layer 39
      into target/scratch/ and checks that it is identical to data/golden_sky_layer39.safetensors.
+     With --tokens other than the sky prompt (see tools/prepare_layer.py): the run writes
+     CACHE/golden_TAG_layer39 and CACHE/golden_TAG_head instead (no data/ file to compare with).
 All 40 layers must already be prepared (tools/prepare_layer.py). The network is only used
 through tools/extract.py (HTTP Range reads of the pinned revision).
 """
@@ -34,8 +36,14 @@ def load_by_path(name):
     return module
 
 
+def prepare_layer_tokens(text):
+    return [int(t) for t in text.split(",")]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--tokens", type=prepare_layer_tokens, default=None,
+                        help="comma-separated token IDs (default: the sky prompt 1719,12515,369)")
     parser.add_argument("--cache", default="data/cache", help="cache directory (default data/cache)")
     parser.add_argument("--force", action="store_true", help="redo steps whose outputs exist")
     args = parser.parse_args()
@@ -44,6 +52,8 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
 
     prepare_layer, extract = load_by_path("prepare_layer"), load_by_path("extract")
+    sequence = args.tokens or prepare_layer.SKY
+    default = sequence == prepare_layer.SKY
     reference = prepare_layer.load_by_path("reference")
     config = reference.load_config()
     last = config.num_hidden_layers - 1
@@ -64,25 +74,28 @@ def main():
         print(f"{step}. {len(names)} tensors for {path.name}")
         extract.extract(str(path), names, weight_map)
 
-    golden = root / "data/golden_sky_head.safetensors"
+    golden = prepare_layer.golden_path(cache, sequence, "head")
     outputs.append(golden)
     if golden.exists() and not args.force:
         print(f"c. skip {golden.name} (exists)")
     else:
         scratch = root / "target/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
-        pattern = scratch / "golden_sky_layer{k}.safetensors"
-        cmd = [sys.executable, "-I", str(TOOLS / "reference.py"), "--tokens", ",".join(map(str, prepare_layer.SKY)),
+        # The sky run only recomputes layer 39 to compare it; another sequence keeps it.
+        pattern = scratch / "golden_sky_layer{k}.safetensors" if default else \
+            prepare_layer.golden_path(cache, sequence, "layer{k}")
+        cmd = [sys.executable, "-I", str(TOOLS / "reference.py"), "--tokens", ",".join(map(str, sequence)),
                "--layers", str(last + 1), "--head", "--cache", str(cache), "--golden-layers", str(last),
                "--out", str(pattern), "--head-out", str(golden.relative_to(root))]
         print("+", " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True)
-        # Regression: the layer-39 golden recomputed in this run is the versioned one.
-        fresh = load_file(scratch / f"golden_sky_layer{last}.safetensors")
-        old = load_file(root / f"data/golden_sky_layer{last}.safetensors")
-        assert fresh.keys() == old.keys() and all(torch.equal(fresh[k], old[k]) for k in old), \
-            f"golden of layer {last} changed"
-        print(f"regression: golden_sky_layer{last} identical to data/ ({len(old)} tensors, torch.equal)")
+        if default:
+            # Regression: the layer-39 golden recomputed in this run is the versioned one.
+            fresh = load_file(scratch / f"golden_sky_layer{last}.safetensors")
+            old = load_file(root / f"data/golden_sky_layer{last}.safetensors")
+            assert fresh.keys() == old.keys() and all(torch.equal(fresh[k], old[k]) for k in old), \
+                f"golden of layer {last} changed"
+            print(f"regression: golden_sky_layer{last} identical to data/ ({len(old)} tensors, torch.equal)")
 
     print(f"\nhead prepared in {time.monotonic() - started:.0f} s")
     for path in outputs:

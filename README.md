@@ -72,7 +72,7 @@ nell'uscita). CPU FP32.
 - `--layers=N` (default 1): esegue i primi N layer, uno alla volta (`model::forward`), e stampa
   l'uscita dell'**ultimo**. Con il default l'uscita è quella del layer 0, invariata. Con `--layers=2`
   gli oggetti sono quelli del layer 1 (con `--layers=3` quelli del layer 2, senza PLE; con `--layers=4` quelli del layer 3, a full attention, con le chiavi `q_proj_query`, `gate`, `query`, `key`, `value`, `query_rope`, `key_rope`, `attn_weights`, `core_attn_out`, `gated`, `attn_out` al posto di quelle della linear attention) (sui suoi stream reali, cioè sull'uscita del layer precedente calcolata da Rust)
-  e contengono anche le chiavi del PLE (vedi sotto). Servono i file di `data/cache/` (vedi "Layer 1 e PLE"); `WeightSource::extracts()` apre, oltre ai file di `data/`, **tutti** i `*.safetensors` di `data/cache/` in ordine di nome (un layer nuovo non richiede modifiche al codice; senza la cartella il layer 0 funziona) e rifiuta un nome di tensore presente in due file;
+  e contengono anche le chiavi del PLE (vedi sotto). Servono i file di `data/cache/` (vedi "Layer 1 e PLE"); `WeightSource::extracts()` apre, oltre ai file di `data/`, **tutti** i `*.safetensors` di `data/cache/` in ordine di nome (un layer nuovo non richiede modifiche al codice; senza la cartella il layer 0 funziona) e rifiuta un nome di tensore presente in due file, salvo che sia parziale (`rows:`) in entrambi: vedi "Una sequenza qualsiasi";
   gli indici >= 40 sono rifiutati con un errore, così come le posizioni >= 2048 nei layer a full attention (l'indexer QSA non c'è, vedi `todo.md`).
 - Argomento posizionale facoltativo `DIR`: legge i pesi da un checkpoint completo invece che
   dagli estratti in `data/`.
@@ -316,6 +316,51 @@ Accordo con l'oracolo (isolata: testa alimentata con il `layer_out` golden del l
 Il margine più piccolo tra due logit adiacenti del top-10 è 1.7e-2, cioè più di 500 volte l'errore misurato: il
 controllo esatto è robusto. In caso di parità esatta `top_k` tiene l'id minore (torch.topk non specifica l'ordine).
 
+## Una sequenza qualsiasi (non solo "the sky is")
+Gli estratti di `data/` e `data/cache/` coprono i token del prompt "the sky is" (1719, 12515, 369). Per un'altra
+sequenza, ad esempio "the sky is the" (`1719,12515,369,279`), mancano la riga di embedding, gli esperti che il router
+sceglie per i token nuovi in ognuno dei 40 layer e le righe n-gram del PLE (layer 1). Per causalità le posizioni già
+note non cambiano: serve solo ciò che il token nuovo tocca. Un solo comando prepara tutto:
+```sh
+tools/.venv/bin/python -I tools/prepare_sequence.py --tokens 1719,12515,369,279
+cargo run --release -- --layers=40 --top=10 --tokens=1719,12515,369,279
+```
+`prepare_sequence.py` esegue, in ordine, la riga di embedding, `prepare_layer.py k --no-golden` per k = 0..39 e
+`prepare_head.py` (un'unica esecuzione dell'oracolo sui 40 layer e sulla testa). Alla fine stampa i primi 10 candidati
+dell'oracolo per l'ultima posizione e i file creati. È ripetibile: i file già presenti per la sequenza vengono saltati.
+Si può preparare anche un solo layer: `prepare_layer.py N --tokens ... [--no-golden] [--force]` (N = 0 è ammesso per
+le sequenze diverse dal prompt "sky").
+
+**Nomi dei file.** Una sequenza diversa dal prompt "sky" ha un'etichetta `TAG` = primi 8 caratteri esadecimali dello
+SHA-1 degli ID separati da virgola (`1719,12515,369,279` -> `85cb97a7`); gli ID stanno anche nei metadati `sequence`
+dei file. I file contengono **solo ciò che manca** nei file esistenti (niente viene scaricato due volte) e non
+vengono scritti se non manca nulla; `data/` non viene mai modificato (nemmeno per il layer 0):
+- `data/cache/embedding.TAG.safetensors`: le righe di embedding mancanti;
+- `data/cache/experts_layer{k}.TAG.safetensors`, k = 0..39: gli esperti mancanti (nel layer 0 si aggiungono a
+  `data/moe_experts.safetensors`);
+- `data/cache/ngram_layer1.TAG.safetensors`: le righe n-gram mancanti;
+- `data/cache/golden_TAG_layer{k}.safetensors` e `golden_TAG_head.safetensors`: i golden dell'oracolo (`prepare_layer.py`
+  li scrive per ogni layer salvo `--no-golden`; `prepare_sequence.py` solo quelli del layer 39 e della testa).
+I file del prompt "sky" mantengono i nomi di sempre.
+
+**Come si legge.** Un tensore parziale (con metadati `rows:NOME`) può essere diviso in più file. Rust
+(`WeightSource::slice`) cerca l'indice nel primo file che lo elenca (prima `data/`, poi `data/cache/` in ordine di nome) e,
+se manca, elenca gli indici disponibili in tutti i file. Un tensore **senza** `rows:` in due file resta un errore. I file
+`golden_*` di `data/cache/` non sono pesi e `extracts()` li salta. L'oracolo fa lo stesso (`cache_files()` in
+`tools/reference.py`: `experts_layer1.safetensors` più `experts_layer1.*.safetensors`; un glob a prefisso `experts_layer1*`
+prenderebbe per errore anche `experts_layer10`).
+
+**Versionato e no.** Nulla di tutto ciò è versionato: `data/cache/` è in `.gitignore`. I golden `data/golden_sky_*` restano i soli versionati.
+
+**Costi misurati** ("the sky is the", 4 token): 18 minuti in tutto (1088 s, di cui circa 40 s per la testa), 17-47 s per layer (per scoprire gli esperti del layer k l'oracolo
+esegue i layer 0..k, ma il costo è dominato da quello fisso: caricamento dei pesi e download degli esperti); download: 725 MB (esperti: 12-30 MB per layer, `lm_head` e i pesi dei layer erano già in cache);
+RAM dell'oracolo: 1.7 GB al massimo. Poi `cargo run --release -- --layers=40 --top=10` impiega 18 s e 285 MB.
+
+Risultato per "the sky is the" (oracolo e Rust coincidono): `' limit'` (id 3798, logit 18.00, p 0.827), `' only'` (14.32, 0.021),
+`' same'` (13.21, 0.007), `' sky'`, `' best'`, `' limits'`, `' limiting'`, `' place'`, `' blue'` (id 6105, 12.10, p 0.002), `' absolute'`:
+"the sky is the limit". Rust contro oracolo: ID dei primi 10 identici; logit con errore relativo 2.4e-6 (massimo assoluto 3.6e-5);
+`layer_out` del layer 39 con errore relativo 2.7e-6 e `expert_ids` esatti in tutti i layer.
+
 ## Coefficienti della Gated DeltaNet
 Le chiavi `log_decay`, `decay` e `beta` hanno 32 valori ciascuna, uno per testa V. Da non confondere con il gate di `hyper_mix` (prima `first_gate`), che mescola i
 quattro stream. Formule del riferimento: `beta = sigmoid(in_proj_b · mixed)` e
@@ -351,7 +396,7 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 - `src/test_util.rs`: helper condivisi dai test (solo `cfg(test)`).
 - `src/ops.rs`: `project`, `group_rms_norm` (RMSNorm per gruppi con `(1 + w)`, usata da `hyper_mix` e dal PLE), `sigmoid`, `silu`, `softmax`, `softplus`.
 - `src/weights.rs`: `WeightSource`, cioè estratti locali (più tutti i `*.safetensors` di `data/cache/` se esistono) o checkpoint con indice; `rows` legge un intervallo di righe di una matrice 2D (`lm_head`) senza passare da `slice`: rifiuta gli estratti parziali (`rows:NAME`); `slice` legge
-  una fetta lungo la dimensione 0 per indice originale (riga di embedding, esperto, riga di una tabella n-gram); `tensor_i64` legge i buffer I64 del PLE.
+  una fetta lungo la dimensione 0 per indice originale, anche se gli indici sono divisi tra più file (riga di embedding, esperto, riga di una tabella n-gram); `tensor_i64` legge i buffer I64 del PLE.
 - `src/safetensors.rs`: lettore del formato; `read_rows` legge un intervallo di righe di una matrice 2D (BF16/F32 -> f32); `read_i64` legge i tensori I64 senza passare per f32 (i float li rifiutano).
 - `docs/pipeline.md`: diagrammi Mermaid del flusso dei dati e dei moduli.
 - `docs/concetti.md`: le operazioni spiegate in modo semplice e il diagramma delle teste.
