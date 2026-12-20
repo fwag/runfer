@@ -1,4 +1,5 @@
 mod config;
+mod full_attention;
 mod hyper_connection;
 mod layer;
 mod linear_attention;
@@ -11,7 +12,8 @@ mod safetensors;
 mod test_util;
 mod weights;
 
-use layer::TokenOutputs;
+use config::ATTN_HEAD_DIM;
+use layer::{AttentionOutputs, TokenOutputs};
 use linear_attention::HEAD_DIM;
 use serde_json::{json, Map, Value};
 use std::{error::Error, path::Path};
@@ -24,10 +26,13 @@ const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--layers=N] [check
   --layers=N      run the first N layers and print the last one (default: 1)
   checkpoint_dir  read the weights from a full checkpoint instead of data/
   output: a JSON array with one object per position of the last layer, with the keys
-  mixed, query, key, value, query_heads, key_heads, log_decay, decay, beta, core_attn_out,
-  z, attn_out, inject, streams, moe_input, moe_inject, router_logits, expert_ids, expert_weights,
-  expert_out, shared_expert_out, shared_gate, moe_out, layer_out;
-  the PLE layer (layer 1) also has ngram_rows, ple_embedding, ple_key_proj, ple_key, ple_value,
+  mixed, <attention keys>, inject, streams, moe_input, moe_inject, router_logits, expert_ids,
+  expert_weights, expert_out, shared_expert_out, shared_gate, moe_out, layer_out.
+  The attention keys of a linear attention layer are query, key, value, query_heads, key_heads,
+  log_decay, decay, beta, core_attn_out, z, attn_out; those of a full attention layer (3, 7, ...)
+  are q_proj_query, gate, query, key, value, query_rope, key_rope, attn_weights, core_attn_out,
+  gated, attn_out.
+  The PLE layer (layer 1) also has ngram_rows, ple_embedding, ple_key_proj, ple_key, ple_value,
   ple_query, ple_gate, ple_conv_input, ple_conv, ple_out, ple_streams";
 
 /// What the command line asks for.
@@ -79,18 +84,41 @@ impl Options {
 fn position_json(out: &TokenOutputs) -> Value {
     let mut map = Map::new();
     map.insert("mixed".into(), json!(out.mixed));
-    map.insert("query".into(), json!(out.query));
-    map.insert("key".into(), json!(out.key));
-    map.insert("value".into(), json!(out.value));
-    map.insert("query_heads".into(), json!(out.query_heads));
-    map.insert("key_heads".into(), json!(out.key_heads));
-    map.insert("log_decay".into(), json!(out.gates.log_decay));
-    map.insert("decay".into(), json!(out.gates.decay));
-    map.insert("beta".into(), json!(out.gates.beta));
-    let core_attn_out: Vec<&[f32]> = out.core_attn_out.chunks_exact(HEAD_DIM).collect();
-    map.insert("core_attn_out".into(), json!(core_attn_out));
-    map.insert("z".into(), json!(out.z));
-    map.insert("attn_out".into(), json!(out.attn_out));
+    match &out.attention {
+        AttentionOutputs::Linear(a) => {
+            map.insert("query".into(), json!(a.query));
+            map.insert("key".into(), json!(a.key));
+            map.insert("value".into(), json!(a.value));
+            map.insert("query_heads".into(), json!(a.query_heads));
+            map.insert("key_heads".into(), json!(a.key_heads));
+            map.insert("log_decay".into(), json!(a.gates.log_decay));
+            map.insert("decay".into(), json!(a.gates.decay));
+            map.insert("beta".into(), json!(a.gates.beta));
+            let core_attn_out: Vec<&[f32]> = a.core_attn_out.chunks_exact(HEAD_DIM).collect();
+            map.insert("core_attn_out".into(), json!(core_attn_out));
+            map.insert("z".into(), json!(a.z));
+            map.insert("attn_out".into(), json!(a.attn_out));
+        }
+        AttentionOutputs::Full(a) => {
+            // Per-head tensors are nested like the golden ones; core_attn_out
+            // and gate stay flat ([4096]) and attn_weights has one row of
+            // position + 1 probabilities per head.
+            let heads = |x: &[f32]| -> Vec<Vec<f32>> {
+                x.chunks_exact(ATTN_HEAD_DIM).map(<[f32]>::to_vec).collect()
+            };
+            map.insert("q_proj_query".into(), json!(heads(&a.q_proj_query)));
+            map.insert("gate".into(), json!(a.gate));
+            map.insert("query".into(), json!(heads(&a.query)));
+            map.insert("key".into(), json!(heads(&a.key)));
+            map.insert("value".into(), json!(heads(&a.value)));
+            map.insert("query_rope".into(), json!(heads(&a.query_rope)));
+            map.insert("key_rope".into(), json!(heads(&a.key_rope)));
+            map.insert("attn_weights".into(), json!(a.attn_weights));
+            map.insert("core_attn_out".into(), json!(a.core_attn_out));
+            map.insert("gated".into(), json!(a.gated));
+            map.insert("attn_out".into(), json!(a.attn_out));
+        }
+    }
     map.insert("inject".into(), json!(out.inject));
     map.insert("streams".into(), json!(out.streams));
     map.insert("moe_input".into(), json!(out.moe_input));
@@ -125,7 +153,6 @@ fn main() -> Result<()> {
         None => WeightSource::extracts()?,
         Some(dir) => WeightSource::checkpoint(Path::new(dir))?,
     };
-    // Layers that cannot be loaded yet are refused by Layer::load.
     let outputs = model::forward(&mut source, &options.tokens, options.layers)?;
     let last = outputs.last().expect("--layers is at least 1");
     let positions: Vec<Value> = last.iter().map(position_json).collect();

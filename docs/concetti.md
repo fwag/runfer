@@ -269,7 +269,7 @@ tra un token e l'altro (molti si ripetono) è un'ottimizzazione per dopo.
 
 # Componenti dei layer successivi
 
-Il PLE è implementato (`src/ple.rs`); la RoPE parziale (sotto) non ancora: serve per arrivare al primo token generato.
+Il PLE (`src/ple.rs`) e la full attention con RoPE parziale (`src/full_attention.rs`, sezione in fondo) sono implementati.
 
 ## PLE: una grande tabella di "frasi" consultata al layer 1
 
@@ -361,3 +361,35 @@ RoPE normale sulle 64 componenti: da verificare sull'oracolo.
 **Attenzione a `rotate_half`.** Nel riferimento la componente `i` è accoppiata
 con la `i + 32` (prima metà con seconda metà), **non** con quella adiacente.
 Le due convenzioni danno risultati diversi: è un errore classico.
+
+## Full attention (tappa 8b): GQA, gate di uscita e cache KV
+
+Il layer 3 (e 7, 11, …, 39) sostituisce la Gated DeltaNet con l'attenzione
+classica, in `src/full_attention.rs`. I pezzi nuovi:
+
+- **GQA (grouped query attention).** 16 teste di query ma solo 2 teste
+  chiave/valore da 256: ogni gruppo di 8 teste di query legge la stessa testa
+  KV (la testa `h` usa la KV `h / 8`). Si risparmia memoria nella cache e
+  proiezioni più piccole (`k_proj` e `v_proj` sono [512, 2048]).
+- **Punteggi.** Per la testa `h` e il token passato `i`: `q_h · k_i / 16`
+  (16 = √256), poi softmax sui token `0..=p` e somma pesata dei valori.
+  Non serve alcuna maschera: nella cache c'è solo il passato.
+- **RoPE parziale.** Solo le prime 64 componenti di query e chiave ruotano (le
+  coppie `(j, j+32)`, angolo `p · θ^(-2j/64)`, `θ = 10^7`); le altre 192 restano
+  intatte. Per il solo testo la mRoPE coincide con la RoPE normale: l'oracolo
+  lo conferma. Rust ripete i passaggi in f32 di torch (frequenze, poi
+  angolo, poi coseno e seno) per avvicinarsi il più possibile ai suoi angoli.
+- **Gate di uscita.** `q_proj` produce per ogni testa 512 valori: i primi 256
+  sono la query, gli altri 256 un gate. L'uscita dell'attenzione si moltiplica
+  per `sigmoid(gate)` (la "manopola del volume" vista per la Gated DeltaNet)
+  prima di `o_proj`.
+- **Cache KV.** Chiavi (già ruotate) e valori di ogni token si accumulano in
+  `FullAttentionState`: è la memoria di questo layer, come la matrice S lo è
+  per la Gated DeltaNet, ma **cresce** con la lunghezza della sequenza (2 × 512
+  float per token e per layer).
+- **Perché l'indexer non c'è.** L'indexer QSA sceglie quali blocchi di token
+  passati guardare, per contesti lunghi. Fino a 2048 token li tiene tutti, cioè
+  equivale alla maschera causale: l'oracolo lo esegue davvero e i test
+  controllano che `indexer_selection` sia esattamente "ogni query vede 0..i".
+  Il Rust rifiuta quindi le posizioni >= 2048 con un errore chiaro; il lavoro
+  mancante è in `todo.md`.

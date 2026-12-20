@@ -1,12 +1,13 @@
 //! One decoder layer of Qwen4-35B-A3B, from the input streams to the layer
-//! output: the composition of the hyper connections, the linear attention block and the
-//! MoE block.
+//! output: the composition of the hyper connections, the attention block (linear
+//! or full, depending on the layer) and the MoE block.
 //!
 //! The weight groups follow the branches of the computation:
 //!   embedding ─ initial_streams ─► 4 streams
 //!   streams ─ ple_step (layer 1 only, see ple.rs) ─► streams + PLE output
 //!   streams ─ hyper_mix (HyperConnWeights) ─► mixed, normalized streams
-//!   mixed ─ linear attention (see linear_attention.rs) ─► attn_out
+//!   mixed ─ linear attention (linear_attention.rs) or full attention
+//!           (full_attention.rs) ─► attn_out
 //!   normalized ─ injection_weights ─► inject
 //!   streams, attn_out, inject ─ reinject ─► new streams
 //!   new streams ─ hyper_mix (mlp_hyper) ─► moe_input, normalized
@@ -15,71 +16,91 @@
 //!   streams, moe_out, moe_inject ─ reinject ─► layer_out
 
 use crate::config::{is_full_attention, LAYERS, PLE_LAYER};
+use crate::full_attention::{
+    full_attention_step, FullAttentionOutputs, FullAttentionState, FullAttentionWeights,
+};
 use crate::hyper_connection::{hyper_mix, injection_weights, reinject, HyperConnWeights, HyperMix};
 use crate::linear_attention::{
-    linear_attention_step, DeltaGates, LinearAttentionState, LinearAttentionWeights,
+    self, linear_attention_step, LinearAttentionState, LinearAttentionWeights,
 };
 use crate::moe::{moe_step, MoeWeights, Routing};
 use crate::ple::{ple_step, PleOutputs, PleState, PleWeights};
 use crate::weights::WeightSource;
 use crate::Result;
 
-/// A linear attention decoder layer with all its weights, except the routed
-/// experts and the n-gram table of the PLE (read on demand).
+/// The attention block of a layer: which one depends on the layer index.
+pub enum Attention {
+    Linear(LinearAttentionWeights),
+    Full(FullAttentionWeights),
+}
+
+/// The memory of the attention block: the same variant as its weights.
+pub enum AttentionState {
+    Linear(LinearAttentionState),
+    Full(FullAttentionState),
+}
+
+/// What the attention block computed for one token: the same variant as its weights.
+pub enum AttentionOutputs {
+    Linear(linear_attention::AttentionOutputs),
+    Full(FullAttentionOutputs),
+}
+
+impl AttentionOutputs {
+    /// The block output, which both kinds have: [WIDTH].
+    pub fn attn_out(&self) -> &[f32] {
+        match self {
+            Self::Linear(a) => &a.attn_out,
+            Self::Full(a) => &a.attn_out,
+        }
+    }
+}
+
+/// A decoder layer with all its weights, except the routed experts and the
+/// n-gram table of the PLE (read on demand).
 pub struct Layer {
     pub ple: Option<PleWeights>, // only the PLE layer
 
     pub hyper: HyperConnWeights,
     pub mlp_hyper: HyperConnWeights,
-    pub attention: LinearAttentionWeights,
+    pub attention: Attention,
     pub moe: MoeWeights,
 }
 
 /// What a layer remembers between the tokens of one sequence.
 pub struct LayerState {
-    pub attention: LinearAttentionState,
+    pub attention: AttentionState,
     pub ple: Option<PleState>, // only the PLE layer
 }
 
 /// Everything a layer computes for one token.
 pub struct TokenOutputs {
-    pub ple: Option<PleOutputs>,    // only the PLE layer; runs first
-    pub mixed: Vec<f32>,            // [WIDTH]
-    pub query: Vec<f32>,            // [QK_DIM], after conv + SiLU, before the L2 norm
-    pub key: Vec<f32>,              // [QK_DIM]
-    pub value: Vec<f32>,            // [V_DIM]
-    pub query_heads: Vec<Vec<f32>>, // [16][HEAD_DIM], L2 norm × 1/sqrt(HEAD_DIM)
-    pub key_heads: Vec<Vec<f32>>,   // [16][HEAD_DIM], L2 norm
-    pub gates: DeltaGates,
-    pub core_attn_out: Vec<f32>, // [V_HEADS × HEAD_DIM], output of the delta rule
-    pub z: Vec<f32>,             // [V_DIM], in_proj_z · mixed, the output gate
-    pub attn_out: Vec<f32>,      // [WIDTH], out_proj of the gated, normalized heads
-    pub inject: Vec<f32>,        // [STREAMS], weight of attn_out in each stream
-    pub streams: Vec<f32>,       // [STREAMS × WIDTH], the updated streams
-    pub moe_input: Vec<f32>,     // [WIDTH], mlp_hyper_connection output
-    pub moe_inject: Vec<f32>,    // [STREAMS], weight of the MoE output in each stream
-    pub router_logits: Vec<f32>, // [EXPERTS]
-    pub routing: Routing,        // top-8 experts and their renormalized weights
-    pub expert_out: Vec<f32>,    // [WIDTH], weighted sum of the 8 routed experts
+    pub ple: Option<PleOutputs>,     // only the PLE layer; runs first
+    pub mixed: Vec<f32>,             // [WIDTH]
+    pub attention: AttentionOutputs, // the intermediate results of the attention block
+    pub inject: Vec<f32>,            // [STREAMS], weight of attn_out in each stream
+    pub streams: Vec<f32>,           // [STREAMS × WIDTH], the updated streams
+    pub moe_input: Vec<f32>,         // [WIDTH], mlp_hyper_connection output
+    pub moe_inject: Vec<f32>,        // [STREAMS], weight of the MoE output in each stream
+    pub router_logits: Vec<f32>,     // [EXPERTS]
+    pub routing: Routing,            // top-8 experts and their renormalized weights
+    pub expert_out: Vec<f32>,        // [WIDTH], weighted sum of the 8 routed experts
     pub shared_expert_out: Vec<f32>, // [WIDTH], shared expert before its gate
-    pub shared_gate: f32,        // sigmoid(shared_expert_gate · moe_input)
-    pub moe_out: Vec<f32>,       // [WIDTH], expert_out + shared_gate · shared_expert_out
-    pub layer_out: Vec<f32>,     // [STREAMS × WIDTH], the streams after the whole layer
+    pub shared_gate: f32,            // sigmoid(shared_expert_gate · moe_input)
+    pub moe_out: Vec<f32>,           // [WIDTH], expert_out + shared_gate · shared_expert_out
+    pub layer_out: Vec<f32>,         // [STREAMS × WIDTH], the streams after the whole layer
 }
 
 fn check_supported(index: usize) -> Result<()> {
     if index >= LAYERS {
         return Err(format!("layer {index} does not exist: the model has {LAYERS} layers").into());
     }
-    if is_full_attention(index) {
-        return Err(format!("layer {index} is full_attention: not implemented yet").into());
-    }
     Ok(())
 }
 
 impl Layer {
     /// Loads layer `index` (0-based). Fails, before reading any weight, for
-    /// the layers that are not implemented yet: full attention.
+    /// the layers that do not exist.
     pub fn load(src: &mut WeightSource, index: usize) -> Result<Self> {
         check_supported(index)?;
         let prefix = format!("model.language_model.layers.{index}.");
@@ -89,7 +110,11 @@ impl Layer {
                 .transpose()?,
             hyper: HyperConnWeights::load(src, &format!("{prefix}attn_hyper_connection."))?,
             mlp_hyper: HyperConnWeights::load(src, &format!("{prefix}mlp_hyper_connection."))?,
-            attention: LinearAttentionWeights::load(src, &prefix)?,
+            attention: if is_full_attention(index) {
+                Attention::Full(FullAttentionWeights::load(src, &prefix)?)
+            } else {
+                Attention::Linear(LinearAttentionWeights::load(src, &prefix)?)
+            },
             moe: MoeWeights::load(src, &prefix)?,
         })
     }
@@ -97,7 +122,10 @@ impl Layer {
     /// The state of a new sequence.
     pub fn new_state(&self) -> LayerState {
         LayerState {
-            attention: LinearAttentionState::default(),
+            attention: match self.attention {
+                Attention::Linear(_) => AttentionState::Linear(LinearAttentionState::default()),
+                Attention::Full(_) => AttentionState::Full(FullAttentionState::default()),
+            },
             ple: self.ple.is_some().then(PleState::default),
         }
     }
@@ -123,9 +151,17 @@ impl Layer {
         };
         let streams = ple.as_ref().map_or(streams, |p| &p.streams);
         let HyperMix { mixed, normalized } = hyper_mix(streams, &self.hyper);
-        let attention = linear_attention_step(&self.attention, &mixed, &mut state.attention);
+        let attention = match (&self.attention, &mut state.attention) {
+            (Attention::Linear(w), AttentionState::Linear(s)) => {
+                AttentionOutputs::Linear(linear_attention_step(w, &mixed, s))
+            }
+            (Attention::Full(w), AttentionState::Full(s)) => {
+                AttentionOutputs::Full(full_attention_step(w, &mixed, s)?)
+            }
+            _ => return Err("the layer state does not match its attention block".into()),
+        };
         let inject = injection_weights(&normalized, &self.hyper);
-        let streams = reinject(streams, &attention.attn_out, &inject);
+        let streams = reinject(streams, attention.attn_out(), &inject);
 
         // MoE side: same gate class on the new streams.
         let HyperMix {
@@ -138,16 +174,8 @@ impl Layer {
 
         Ok(TokenOutputs {
             ple,
-            query: attention.query,
-            key: attention.key,
-            value: attention.value,
-            query_heads: attention.query_heads,
-            key_heads: attention.key_heads,
-            gates: attention.gates,
-            core_attn_out: attention.core_attn_out,
             mixed,
-            z: attention.z,
-            attn_out: attention.attn_out,
+            attention,
             inject,
             streams,
             moe_input,
@@ -166,7 +194,7 @@ impl Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{STREAMS, WIDTH};
+    use crate::config::{ATTN_HEADS, STREAMS, WIDTH};
     use crate::hyper_connection::initial_streams;
     use crate::linear_attention::{HEAD_DIM, V_DIM, V_HEADS};
     use crate::moe::{EXPERTS, TOP_K};
@@ -189,18 +217,26 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_layers_are_refused_before_loading_any_weight() {
-        // The check comes before any tensor is read: these layers have no
-        // weights in the extracts, so a failure other than the expected
-        // message would show up here.
+    fn a_layer_that_does_not_exist_is_refused_before_loading_any_weight() {
+        // The check comes before any tensor is read: layer 40 has no weights
+        // in the extracts, so a failure other than the expected message
+        // would show up here.
         let mut source = WeightSource::extracts().unwrap();
-        let mut message = |index| Layer::load(&mut source, index).err().unwrap().to_string();
-        assert_eq!(message(3), "layer 3 is full_attention: not implemented yet");
-        assert_eq!(
-            message(39),
-            "layer 39 is full_attention: not implemented yet"
-        );
-        assert!(message(40).contains("layer 40 does not exist"));
+        let message = Layer::load(&mut source, 40).err().unwrap().to_string();
+        assert!(message.contains("layer 40 does not exist"), "{message}");
+        // Layer 39 exists (full attention): it fails only because its weights
+        // are not in the extracts.
+        let message = Layer::load(&mut source, 39).err().unwrap().to_string();
+        assert!(message.contains("layers.39."), "{message}");
+    }
+
+    /// The outputs of the linear attention block of a token (the tests of
+    /// layers 0-2 look at them).
+    fn linear(out: &TokenOutputs) -> &linear_attention::AttentionOutputs {
+        match &out.attention {
+            AttentionOutputs::Linear(a) => a,
+            AttentionOutputs::Full(_) => panic!("expected a linear attention layer"),
+        }
     }
 
     #[test]
@@ -237,22 +273,25 @@ mod tests {
             assert!(out.ple.is_none(), "layer 0 has no PLE");
             let state_diff = assert_close(
                 &format!("token {i} state"),
-                state.attention.memory(),
+                match &state.attention {
+                    AttentionState::Linear(attention) => attention.memory(),
+                    AttentionState::Full(_) => unreachable!("layer 0 is linear"),
+                },
                 &state_ref[i * state_len..(i + 1) * state_len],
             );
             let out_diff = assert_close(
                 &format!("token {i} core_attn_out"),
-                &out.core_attn_out,
+                &linear(&out).core_attn_out,
                 &out_ref[i * out_len..(i + 1) * out_len],
             );
             let z_diff = assert_close(
                 &format!("token {i} z"),
-                &out.z,
+                &linear(&out).z,
                 &z_ref[i * V_DIM..][..V_DIM],
             );
             let attn_diff = assert_close(
                 &format!("token {i} attn_out"),
-                &out.attn_out,
+                out.attention.attn_out(),
                 &attn_ref[i * WIDTH..][..WIDTH],
             );
             let inject_diff = assert_close(
@@ -364,23 +403,42 @@ mod tests {
     }
 
     /// Every key of the golden file with the actual values of one token,
-    /// named like the tensors of data/golden_sky_layer{k}.safetensors.
-    /// The PLE keys are present only for layers with a PLE block.
+    /// named like the tensors of data/golden_sky_layer{k}.safetensors. The
+    /// attention keys depend on the kind of layer and the PLE keys are present
+    /// only for layers with a PLE block. Two keys are not here: `attn_weights`
+    /// (full attention, see `compare_with_golden`) and `state` (linear
+    /// attention, compared by the callers).
     fn layer_keys(out: &TokenOutputs) -> Vec<(&'static str, Vec<f32>)> {
         let flat = |heads: &[Vec<f32>]| heads.concat();
-        let mut keys = vec![
-            ("mixed", out.mixed.clone()),
-            ("query", out.query.clone()),
-            ("key", out.key.clone()),
-            ("value", out.value.clone()),
-            ("query_heads", flat(&out.query_heads)),
-            ("key_heads", flat(&out.key_heads)),
-            ("log_decay", out.gates.log_decay.clone()),
-            ("decay", out.gates.decay.clone()),
-            ("beta", out.gates.beta.clone()),
-            ("core_attn_out", out.core_attn_out.clone()),
-            ("z", out.z.clone()),
-            ("attn_out", out.attn_out.clone()),
+        let mut keys = vec![("mixed", out.mixed.clone())];
+        match &out.attention {
+            AttentionOutputs::Linear(a) => keys.extend([
+                ("query", a.query.clone()),
+                ("key", a.key.clone()),
+                ("value", a.value.clone()),
+                ("query_heads", flat(&a.query_heads)),
+                ("key_heads", flat(&a.key_heads)),
+                ("log_decay", a.gates.log_decay.clone()),
+                ("decay", a.gates.decay.clone()),
+                ("beta", a.gates.beta.clone()),
+                ("core_attn_out", a.core_attn_out.clone()),
+                ("z", a.z.clone()),
+                ("attn_out", a.attn_out.clone()),
+            ]),
+            AttentionOutputs::Full(a) => keys.extend([
+                ("q_proj_query", a.q_proj_query.clone()),
+                ("gate", a.gate.clone()),
+                ("query", a.query.clone()),
+                ("key", a.key.clone()),
+                ("value", a.value.clone()),
+                ("query_rope", a.query_rope.clone()),
+                ("key_rope", a.key_rope.clone()),
+                ("core_attn_out", a.core_attn_out.clone()),
+                ("gated", a.gated.clone()),
+                ("attn_out", a.attn_out.clone()),
+            ]),
+        }
+        keys.extend([
             ("inject", out.inject.clone()),
             ("streams", out.streams.clone()),
             ("moe_input", out.moe_input.clone()),
@@ -392,7 +450,7 @@ mod tests {
             ("shared_gate", vec![out.shared_gate]),
             ("moe_out", out.moe_out.clone()),
             ("layer_out", out.layer_out.clone()),
-        ];
+        ]);
         let Some(ple) = out.ple.as_ref() else {
             return keys;
         };
@@ -411,6 +469,16 @@ mod tests {
         keys
     }
 
+    /// The golden attention weights of token `i`: the golden tensor is
+    /// [ATTN_HEADS][seq][seq] with zeros above the diagonal; this is
+    /// [ATTN_HEADS][i + 1], flattened like `FullAttentionOutputs::attn_weights.concat()`.
+    fn golden_attn_weights(golden: &mut Shard, seq: usize, i: usize) -> Vec<f32> {
+        let data = golden.read("attn_weights").unwrap().data;
+        (0..ATTN_HEADS)
+            .flat_map(|h| data[(h * seq + i) * seq..][..i + 1].to_vec())
+            .collect()
+    }
+
     /// Compares every key of the golden file of `layer` with the outputs of the
     /// three tokens, prints the maximum absolute difference and the magnitude
     /// (largest |expected|) of each key, and asserts the tolerance `abs` + `rel`
@@ -425,11 +493,21 @@ mod tests {
     ) {
         let mut golden = Shard::open(&golden_path(layer)).unwrap();
         let has_ple = golden.contains("ngram_rows");
+        let seq = outputs.len();
         let mut worst: Vec<(&str, f32, f32, bool)> = Vec::new(); // key, max diff, magnitude, within
         for (i, out) in outputs.iter().enumerate() {
-            for (name, actual) in layer_keys(out) {
-                let expected = golden.read(name).unwrap().data;
-                let expected = &expected[i * actual.len()..][..actual.len()];
+            let mut keys = layer_keys(out);
+            if let AttentionOutputs::Full(a) = &out.attention {
+                keys.push(("attn_weights", a.attn_weights.concat()));
+            }
+            for (name, actual) in keys {
+                let expected = if name == "attn_weights" {
+                    golden_attn_weights(&mut golden, seq, i)
+                } else {
+                    let all = golden.read(name).unwrap().data;
+                    all[i * actual.len()..][..actual.len()].to_vec()
+                };
+                let expected = &expected[..];
                 let diff = actual.iter().zip(expected).map(|(a, e)| (a - e).abs());
                 let max = diff.clone().fold(0.0_f32, f32::max);
                 let magnitude = expected.iter().fold(0.0_f32, |m, e| m.max(e.abs()));
@@ -454,6 +532,27 @@ mod tests {
                     ple.ngram_rows,
                     rows[i * 16..][..16],
                     "{label} token {i} ngram_rows"
+                );
+            }
+            if golden.contains("indexer_selection") {
+                // The indexer is not implemented: Rust attends to the causal
+                // selection (query i sees exactly 0..=i); the oracle's
+                // indexer must have selected the same tokens, -1 elsewhere.
+                let selection = golden.read_i64("indexer_selection").unwrap();
+                let slots = selection.shape[1];
+                let row = &selection.data[i * slots..][..slots];
+                // The oracle lists the selected positions in score order, so
+                // sort them before comparing; the unused slots hold -1.
+                let mut seen: Vec<i64> = row.iter().copied().filter(|&p| p >= 0).collect();
+                seen.sort_unstable();
+                assert_eq!(
+                    seen,
+                    (0..=i as i64).collect::<Vec<_>>(),
+                    "{label} token {i} selection"
+                );
+                assert!(
+                    row.iter().filter(|&&p| p < 0).all(|&p| p == -1),
+                    "{label} token {i}"
                 );
             }
             let ids = golden.read("expert_ids").unwrap().data;
@@ -487,11 +586,14 @@ mod tests {
         let mut source = WeightSource::extracts().unwrap();
         let loaded = Layer::load(&mut source, layer).unwrap();
         let mut state = loaded.new_state();
-        let state_ref = Shard::open(&golden_path(layer))
-            .unwrap()
-            .read("state")
-            .unwrap()
-            .data;
+        // The linear attention memory is in the golden file; the KV cache of
+        // full attention is covered by the key_rope and value keys.
+        let mut golden = Shard::open(&golden_path(layer)).unwrap();
+        let state_ref = if golden.contains("state") {
+            golden.read("state").unwrap().data
+        } else {
+            Vec::new()
+        };
         let state_len = V_HEADS * HEAD_DIM * HEAD_DIM;
         let mut outputs = Vec::new();
         for (i, token) in SKY.into_iter().enumerate() {
@@ -501,12 +603,14 @@ mod tests {
                     .step(token, streams, &mut state, &mut source)
                     .unwrap(),
             );
-            let diff = assert_close(
-                &format!("layer {layer} token {i} state"),
-                state.attention.memory(),
-                &state_ref[i * state_len..][..state_len],
-            );
-            println!("token {i}: state {diff:.3e}");
+            if let AttentionState::Linear(attention) = &state.attention {
+                let diff = assert_close(
+                    &format!("layer {layer} token {i} state"),
+                    attention.memory(),
+                    &state_ref[i * state_len..][..state_len],
+                );
+                println!("token {i}: state {diff:.3e}");
+            }
         }
         compare_with_golden(
             layer,
@@ -552,5 +656,15 @@ mod tests {
     #[test]
     fn layers_0_to_2_end_to_end_match_the_oracle() {
         check_end_to_end(2);
+    }
+
+    #[test]
+    fn layer3_isolated_matches_the_oracle() {
+        check_isolated(3);
+    }
+
+    #[test]
+    fn layers_0_to_3_end_to_end_match_the_oracle() {
+        check_end_to_end(3);
     }
 }

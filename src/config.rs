@@ -8,6 +8,19 @@ pub const RMS_NORM_EPS: f32 = 1e-6;
 pub const LAYERS: usize = 40; // num_hidden_layers
 pub const FULL_ATTENTION_INTERVAL: usize = 4; // full_attention_interval
 
+// Full attention (layers 3, 7, ..., 39), config names in the comments.
+pub const ATTN_HEADS: usize = 16; // num_attention_heads
+pub const KV_HEADS: usize = 2; // num_key_value_heads
+pub const ATTN_HEAD_DIM: usize = 256; // head_dim
+pub const ROPE_THETA: f32 = 1e7; // rope_parameters.rope_theta
+/// Dimensions of each head that RoPE rotates: head_dim × partial_rotary_factor
+/// (0.25) = 64. The other 192 dimensions are left untouched.
+pub const ROTARY_DIM: usize = 64;
+/// indexer_budget: the QSA indexer keeps at most this many tokens. Up to this
+/// length it selects all of them (the causal mask), which is all Rust
+/// implements; see todo.md.
+pub const INDEXER_BUDGET: usize = 2048;
+
 // PLE (per-layer embeddings), config names in the comments.
 pub const NGRAM_SIZE: usize = 3; // ngram_size
 pub const HEADS_PER_NGRAM: usize = 8; // heads_per_ngram

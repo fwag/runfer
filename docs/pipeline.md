@@ -1,9 +1,9 @@
-# Pipeline dei layer 0 e 1
+# Pipeline dei layer 0-3
 
 Diagrammi in Mermaid: si vedono renderizzati su GitHub/GitLab, in VS Code
 (estensione "Markdown Preview Mermaid Support") o su https://mermaid.live.
 
-Convenzioni: rettangoli = funzioni Rust (`src/hyper_connection.rs`, `src/linear_attention.rs`, `src/moe.rs`, `src/ple.rs`, `src/layer.rs`, `src/ops.rs`);
+Convenzioni: rettangoli = funzioni Rust (`src/hyper_connection.rs`, `src/linear_attention.rs`, `src/full_attention.rs`, `src/moe.rs`, `src/ple.rs`, `src/layer.rs`, `src/ops.rs`);
 etichette sulle frecce = shape dei vettori; in tratteggio le parti non
 ancora implementate.
 
@@ -12,7 +12,7 @@ ancora implementate.
 Ogni layer ha la stessa struttura: due blocchi (attenzione e MoE), ciascuno
 racchiuso da una hyper connection che legge i quattro stream e poi vi
 reinietta l'uscita. Nei layer di tipo full_attention (3, 7, …, 39) cambia
-solo il blocco di attenzione. Il layer 1 ha in più il blocco PLE (subito
+solo il blocco di attenzione (`Attention::Full`, dettagli sotto). Il layer 1 ha in più il blocco PLE (subito
 dopo gli stream di ingresso, dettagli sotto), che somma il suo `ple_out` agli
 stream prima dell'attenzione; negli altri layer quel blocco manca.
 
@@ -23,7 +23,7 @@ flowchart TD
     ini -->|"streams [8192]"| ple["PLE (solo layer 1)<br/>streams + ple_out"]
     tok -.->|"token id"| ple
     ple -->|"streams [8192]"| hc1["hyper connection<br/>(attn_hyper)"]
-    hc1 -->|"mixed [2048]"| att["linear attention<br/>(Gated DeltaNet)"]
+    hc1 -->|"mixed [2048]"| att["linear attention (Gated DeltaNet)<br/>oppure full attention (layer 3, 7, ...)"]
     att -->|"attn_out [2048]"| re1["reinject"]
     hc1 -->|"inject [4]"| re1
     ple -->|"streams [8192]"| re1
@@ -162,6 +162,31 @@ flowchart TD
     op --> out(["attn_out [2048]"])
 ```
 
+## Full attention (src/full_attention.rs, layer 3, 7, …, 39)
+
+```mermaid
+flowchart TD
+    m(["mixed [2048]"]) --> pq["project(q_proj) [8192]<br/>16 teste × (query 256 | gate 256)"]
+    m --> pk["project(k_proj) [512]<br/>2 teste KV × 256"]
+    m --> pv["project(v_proj)"]
+    pq -->|"query [16, 256]"| nq["q_norm per testa<br/>group_rms_norm"]
+    pq -->|"gate [4096]"| gt["sigmoid"]
+    pk --> nk["k_norm per testa"]
+    nq --> rq["apply_rope (prime 64 dim)<br/>rope_angles(posizione)"]
+    nk --> rk["apply_rope"]
+    rk -->|"key_rope [2, 256]"| kv[("cache KV<br/>FullAttentionState<br/>posizioni 0..p")]
+    pv -->|"value [2, 256]"| kv
+    rq -->|"query_rope [16, 256]"| ah["attend_head (per testa)<br/>testa h usa la testa KV h / 8<br/>score = q·k / 16, softmax, Σ peso · value"]
+    kv --> ah
+    ah -->|"attn_weights [16][p+1]<br/>core_attn_out [4096]"| gm["core_attn_out ⊙ sigmoid(gate)"]
+    gt --> gm
+    gm -->|"gated [4096]"| op["project(o_proj)"]
+    op --> out(["attn_out [2048]"])
+    idx["indexer QSA (self_attn.indexer.*)<br/>non implementato: sotto 2048 token<br/>seleziona tutto = maschera causale"]:::future
+    idx -.-> ah
+    classDef future stroke-dasharray: 5 5
+```
+
 ## MoE (src/moe.rs)
 
 ```mermaid
@@ -185,13 +210,17 @@ flowchart LR
     model --> layer
     model --> hc
     layer["layer.rs<br/>Layer: composizione del layer"] --> hc["hyper_connection.rs<br/>hyper_mix, reinject, initial_streams"]
+    layer --> fa["full_attention.rs<br/>GQA, RoPE parziale, FullAttentionState"]
+    fa --> cfg
+    fa --> ops
+    fa --> weights
     layer --> la["linear_attention.rs<br/>Gated DeltaNet + LinearAttentionState"]
     layer --> moe["moe.rs<br/>router, esperti, esperto condiviso"]
     layer --> ple["ple.rs<br/>hash n-gram, PleState, ple_step"]
     ple --> cfg
     ple --> ops
     ple --> weights
-    hc --> cfg["config.rs<br/>WIDTH, STREAMS, LAYERS, is_full_attention"]
+    hc --> cfg["config.rs<br/>WIDTH, STREAMS, LAYERS, is_full_attention, costanti della full attention"]
     la --> cfg
     layer --> cfg
     moe --> cfg

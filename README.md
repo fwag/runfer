@@ -71,9 +71,9 @@ nell'uscita). CPU FP32.
 - Senza `--tokens=` la sequenza è il solo token 7.
 - `--layers=N` (default 1): esegue i primi N layer, uno alla volta (`model::forward`), e stampa
   l'uscita dell'**ultimo**. Con il default l'uscita è quella del layer 0, invariata. Con `--layers=2`
-  gli oggetti sono quelli del layer 1 (con `--layers=3` quelli del layer 2, senza PLE) (sui suoi stream reali, cioè sull'uscita del layer 0 calcolata da Rust)
+  gli oggetti sono quelli del layer 1 (con `--layers=3` quelli del layer 2, senza PLE; con `--layers=4` quelli del layer 3, a full attention, con le chiavi `q_proj_query`, `gate`, `query`, `key`, `value`, `query_rope`, `key_rope`, `attn_weights`, `core_attn_out`, `gated`, `attn_out` al posto di quelle della linear attention) (sui suoi stream reali, cioè sull'uscita del layer precedente calcolata da Rust)
   e contengono anche le chiavi del PLE (vedi sotto). Servono i file di `data/cache/` (vedi "Layer 1 e PLE"); `WeightSource::extracts()` apre, oltre ai file di `data/`, **tutti** i `*.safetensors` di `data/cache/` in ordine di nome (un layer nuovo non richiede modifiche al codice; senza la cartella il layer 0 funziona) e rifiuta un nome di tensore presente in due file;
-  i layer a full attention (3, 7, ...) e gli indici >= 40 sono rifiutati con un errore.
+  gli indici >= 40 sono rifiutati con un errore, così come le posizioni >= 2048 nei layer a full attention (l'indexer QSA non c'è, vedi `todo.md`).
 - Argomento posizionale facoltativo `DIR`: legge i pesi da un checkpoint completo invece che
   dagli estratti in `data/`.
 - Le vecchie opzioni `--qkv`, `--heads`, `--gates`, `--two-tokens` e la forma `DIR ID` non
@@ -135,7 +135,7 @@ tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --out 'data
 `verify.py` ne controlla forme e distinzione tra le posizioni; Rust calcola tutte e tre le posizioni (`--tokens=1719,12515,369`) e `verify.py` confronta ogni tensore dell'oracolo con la chiave Rust dello stesso nome.
 
 ## Layer 1 e PLE (cache non versionata)
-Stato: Rust esegue i layer 0, 1 e 2 (`--layers=3`) e coincide con l'oracolo; il layer 2 è `linear_attention` senza PLE, con lo stesso codice di calcolo del layer 1 e solo i file `layer2` e `experts_layer2` in `data/cache/`.
+Stato: Rust esegue i layer 0, 1, 2 e 3 (`--layers=4`) e coincide con l'oracolo; il layer 3 è full attention (vedi sotto); il layer 2 è `linear_attention` senza PLE, con lo stesso codice di calcolo del layer 1 e solo i file `layer2` e `experts_layer2` in `data/cache/`.
 Il layer 1 è ancora `linear_attention`, ma ha in più il blocco PLE (prima dell'attenzione). I suoi pesi
 non stanno in `data/` (la quota LFS di GitHub è 1 GB) ma in `data/cache/`, escluso da git
 (`/data/cache/` in `.gitignore`). Si rigenera con `tools/prepare_layer.py 1` (solo richieste HTTP Range
@@ -189,8 +189,10 @@ costruiti come fa `Qwen4MoeTextModel.forward`. Il golden ha, oltre alle chiavi c
 `gate`, `query`/`key`/`value` (prima di RoPE), `query_rope`/`key_rope`, `attn_weights` [16, seq, seq],
 `core_attn_out`, `gated` (ingresso di `o_proj`) e `indexer_selection` (int64, indici KV con -1 per gli slot
 vuoti). L'oracolo verifica anche che l'indexer, sotto il budget di 2048 token, equivalga alla maschera
-causale, e che un RoPE scritto a mano coincida con quello della libreria. Il **Rust non lo implementa ancora**
-(stage 8b; l'indexer è in `todo.md`): `verify.py` stampa che il layer 3 è saltato.
+causale, e che un RoPE scritto a mano coincida con quello della libreria. Il **Rust** esegue il layer 3 (`src/full_attention.rs`, stage 8b) con la
+normale maschera causale, senza indexer (in `todo.md`): i test e `verify.py` confrontano tutte le chiavi del golden
+e controllano che `indexer_selection` sia la selezione causale (la query i vede esattamente 0..i). I tensori
+`self_attn.indexer.*` non vengono letti. Con `--layers=4` il Rust impiega circa 1 s e 280 MB di RAM sul prompt "the sky is".
 Layout della cache: `data/cache/layer{N}.safetensors`, `experts_layer{N}.safetensors` e, per il layer con PLE,
 `ngram_layer{N}.safetensors` (non versionata). I golden versionati sono `data/golden_layer0.safetensors`
 ([7, 7]) e `data/golden_sky_layer0` … `golden_sky_layer3` (sequenza "the sky is").
@@ -215,11 +217,11 @@ file oracolo: `ngram_rows` [16] (interi, le righe globali della tabella), `ple_e
 - I token precedenti per l'hash sono EOS (248044) prima dell'inizio e **dopo ogni EOS** il contesto
   riparte (`_shift_right_ignore_eos`).
 - Test: hash, riparto dopo EOS, mappa riga globale -> shard, radice con segno e convoluzione con
-  valori calcolati a mano; poi, per ogni layer k = 1, 2, due test contro l'oracolo (`layer{k}_isolated_matches_the_oracle`: il layer k
+  valori calcolati a mano; poi, per ogni layer k = 1, 2, 3, due test contro l'oracolo (`layer{k}_isolated_matches_the_oracle`: il layer k
   riceve il `layer_out` **oracolo** del layer k-1; `layers_0_and_1_end_to_end_match_the_oracle` e
-  `layers_0_to_2_end_to_end_match_the_oracle`: layer 0..k in Rust). Tutte le chiavi del golden sono confrontate;
-  `expert_ids` e (al layer 1) `ngram_rows` sono esatti. Tollerano 2e-5 assoluto + 2e-5 relativo e si **saltano**
-  (nominando `tools/prepare_layer.py k`) se i file di `data/cache/` di quel layer mancano. Per aggiungere il layer 3 basta
+  `layers_0_to_2_end_to_end_match_the_oracle`, `layers_0_to_3_end_to_end_match_the_oracle`: layer 0..k in Rust). Tutte le chiavi del golden sono confrontate
+  (al layer 3 anche `attn_weights`, e `indexer_selection` con la selezione causale); `expert_ids` e (al layer 1) `ngram_rows` sono esatti. Tollerano 2e-5 assoluto + 2e-5 relativo e si **saltano**
+  (nominando `tools/prepare_layer.py k`) se i file di `data/cache/` di quel layer mancano. Per aggiungere un altro layer basta
   preparare i dati e aggiungere una riga di test (gli helper `check_isolated(k)` e `check_end_to_end(k)` sono parametrici).
   `verify.py` esegue `--layers=k+1` per ogni layer k >= 1 con golden e cache presenti, confronta con
   `golden_sky_layer{k}` e stampa quali layer salta.
@@ -238,7 +240,7 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 ## Struttura del codice
 - `src/main.rs`: CLI (`Options`, con `--tokens` e `--layers`) e output JSON dell'ultimo layer eseguito; chiama `model::forward`.
 - `src/model.rs`: `forward(src, tokens, layers)`, l'esecuzione layer per layer. L'ordine è "layer-major": un layer elabora tutti i token, poi viene scartato e si carica il successivo, così in memoria ci sono i pesi di un solo layer alla volta (la VM ha 7 GB di RAM e i 40 layer in FP32 non ci stanno). Restituisce le uscite per layer e per token.
-- `src/config.rs`: costanti del modello condivise da più moduli (`WIDTH`, `STREAMS`, `RMS_NORM_EPS`, `LAYERS`, `FULL_ATTENTION_INTERVAL`, e quelle del PLE: `NGRAM_SIZE`, `HEADS_PER_NGRAM`, `EOS_TOKEN`,
+- `src/config.rs`: costanti del modello condivise da più moduli (`WIDTH`, `STREAMS`, `RMS_NORM_EPS`, `LAYERS`, `FULL_ATTENTION_INTERVAL`, quelle della full attention: `ATTN_HEADS`, `KV_HEADS`, `ATTN_HEAD_DIM`, `ROPE_THETA`, `ROTARY_DIM`, `INDEXER_BUDGET`, e quelle del PLE: `NGRAM_SIZE`, `HEADS_PER_NGRAM`, `EOS_TOKEN`,
   `PLE_CONV_KERNEL`, `PLE_CONV_DILATION`, `SPLIT_NGRAM_PARTS`, `NGRAM_VOCAB_DIVISOR`, `PLE_LAYER`),
   ciascuna con il nome del `config.json`, e `is_full_attention(indice)`.
 - `src/ple.rs`: blocco PLE: `PleWeights`, `ngram_rows` (hash), `shard_location` (riga globale -> shard e riga locale),
@@ -249,11 +251,14 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 - `src/linear_attention.rs`: blocco Gated DeltaNet: `LinearAttentionWeights` (che raggruppa `QkvWeights`, `GateWeights`, `OutputWeights`),
   `conv_step`, `normalized_heads`, `delta_gates`, `delta_rule_step`, `gated_rms_norm`, lo stato
   ricorrente `LinearAttentionState` (storia della convoluzione e memoria) e `linear_attention_step`.
+- `src/full_attention.rs`: blocco di full attention (GQA con RoPE parziale, gate di uscita, cache KV): `FullAttentionWeights`,
+  `rope_angles` e `apply_rope`, `attend_head` (una testa sulla cache), lo stato `FullAttentionState` (la cache KV),
+  `full_attention_step` e `FullAttentionOutputs`. Rifiuta le posizioni >= `INDEXER_BUDGET`.
 - `src/moe.rs`: blocco MoE: `MoeWeights` (router, esperto condiviso e nomi dei tensori degli esperti), `RouterWeights`, `SharedExpertWeights`, `route` (top-8 del router),
   `gated_mlp`, `routed_experts` (legge dal `WeightSource` gli 8 esperti scelti), `shared_expert`
   e `moe_step`.
-- `src/layer.rs`: `Layer`, `LayerState` (stato di attenzione lineare e, al layer 1, del PLE) e `TokenOutputs`; `Layer::load(src, indice)` costruisce il prefisso `model.language_model.layers.{indice}.`, carica il PLE al layer 1 e rifiuta i layer non ancora implementati (full attention: 3, 7, ..., 39; indice >= 40); `Layer::step(token, stream, stato, src)` compone PLE (se c'è), hyper connection, attenzione
-  lineare e MoE per un token; contiene i test contro l'oracolo (prompt "the sky is": layer 0, layer 1 e 2 isolati e layer 0+1, 0..2).
+- `src/layer.rs`: `Layer`, `LayerState` (stato dell'attenzione e, al layer 1, del PLE) e `TokenOutputs`; le enum `Attention`, `AttentionState` e `AttentionOutputs` scelgono tra linear e full attention in base a `is_full_attention`; `Layer::load(src, indice)` costruisce il prefisso `model.language_model.layers.{indice}.`, carica il PLE al layer 1 e rifiuta gli indici >= 40; `Layer::step(token, stream, stato, src)` compone PLE (se c'è), hyper connection, attenzione
+  (lineare o full) e MoE per un token; contiene i test contro l'oracolo (prompt "the sky is": layer 0, layer 1, 2 e 3 isolati e layer 0+1, 0..2, 0..3).
 - `src/test_util.rs`: helper condivisi dai test (solo `cfg(test)`).
 - `src/ops.rs`: `project`, `group_rms_norm` (RMSNorm per gruppi con `(1 + w)`, usata da `hyper_mix` e dal PLE), `sigmoid`, `silu`, `softmax`, `softplus`.
 - `src/weights.rs`: `WeightSource`, cioè estratti locali (più tutti i `*.safetensors` di `data/cache/` se esistono) o checkpoint con indice; `slice` legge

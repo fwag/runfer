@@ -148,6 +148,24 @@ def compare_with_oracle(label, rust, golden_path):
             np.testing.assert_array_equal(rows, ref, err_msg=f"{label} {name}")
             print(f"{label + ' ' + name:24s} exact")
             continue
+        if name == "indexer_selection":
+            # Rust has no indexer: it attends to the causal selection, so the
+            # oracle's indexer must have selected exactly the same tokens
+            # (query i sees the keys 0..i, -1 in the unused slots).
+            for i, row in enumerate(ref):
+                assert sorted(row[row >= 0].tolist()) == list(range(i + 1)), (label, name, i)
+            print(f"{label + ' ' + name:24s} == causal selection")
+            continue
+        if name == "attn_weights":
+            # Golden [heads, seq, seq] with zeros above the diagonal; Rust prints
+            # position i as [heads][i + 1]: pad with zeros to compare.
+            heads, seq, _ = ref.shape
+            padded = np.zeros((heads, seq, seq), dtype=np.float32)
+            for i, position in enumerate(rust):
+                assert [len(row) for row in position[name]] == [i + 1] * heads, (label, i)
+                padded[:, i, : i + 1] = position[name]
+            report(f"{label} {name}", padded, ref)
+            continue
         if name == "expert_ids":
             # Routing decisions: exact match, no tolerance.
             ids = np.array([position[name] for position in rust], dtype=np.float32)
@@ -186,7 +204,8 @@ compare_with_oracle("sky", rust_sky, root / "data/golden_sky_layer0.safetensors"
 print("Rust matches the transformers oracle at all 3 positions of 'the sky is'")
 
 # --- Layers k >= 1, only those with their golden file AND cache extracts ------
-# (full-attention layers are skipped: Rust does not implement them yet)
+# (full-attention layers too: their golden file also has attn_weights and
+# indexer_selection, handled in compare_with_oracle)
 # Layer k runs on OUR output of layers 0..k-1 (--layers=k+1), so errors
 # accumulate; the tolerance is the same as above. Layers with a PLE block
 # also need ngram_layer{k} (the golden file has ngram_rows then).
@@ -195,9 +214,6 @@ for k in range(1, 40):
     golden_path = root / f"data/golden_sky_layer{k}.safetensors"
     if not golden_path.exists():
         break
-    if "indexer_selection" in read_safetensors(golden_path):
-        skipped.append(f"layer {k}: full attention not implemented in Rust yet, skipped")
-        continue
     needed = [f"layer{k}", f"experts_layer{k}"]
     if "ngram_rows" in read_safetensors(golden_path):
         needed.append(f"ngram_layer{k}")
