@@ -118,9 +118,46 @@ pub fn top_k(values: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     (ids, top)
 }
 
+/// One candidate for the next token.
+pub struct Candidate {
+    pub id: usize,
+    pub logit: f32,
+    /// Probability: softmax of the logits over the whole vocabulary.
+    pub prob: f64,
+}
+
+/// The `n` most likely next tokens with their probabilities. The softmax is
+/// computed in f64 (a sum of 248320 terms) and subtracts the maximum logit,
+/// which is `top_logits[0]`, so that exp cannot overflow.
+pub fn top_candidates(logits: &[f32], n: usize) -> Vec<Candidate> {
+    let (ids, top) = top_k(logits, n);
+    let max = top[0] as f64;
+    let sum: f64 = logits.iter().map(|&l| (l as f64 - max).exp()).sum();
+    ids.into_iter()
+        .zip(top)
+        .map(|(id, logit)| Candidate {
+            id,
+            logit,
+            prob: (logit as f64 - max).exp() / sum,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidates_have_softmax_probabilities() {
+        // exp(0) : exp(-1) : exp(-2) : exp(-3), the sum is 1.5532...
+        let c = top_candidates(&[-2.0, 0.0, -3.0, -1.0], 3);
+        assert_eq!(c.iter().map(|c| c.id).collect::<Vec<_>>(), [1, 3, 0]);
+        let sum = 1.0 + (-1.0f64).exp() + (-2.0f64).exp() + (-3.0f64).exp();
+        assert!((c[0].prob - 1.0 / sum).abs() < 1e-12);
+        assert!((c[1].prob - (-1.0f64).exp() / sum).abs() < 1e-12);
+        // Large logits do not overflow.
+        assert!((top_candidates(&[1000.0, 1000.0], 1)[0].prob - 0.5).abs() < 1e-12);
+    }
 
     #[test]
     fn top_k_is_descending_and_ties_keep_the_lower_id() {

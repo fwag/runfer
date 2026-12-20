@@ -11,23 +11,28 @@ mod ple;
 mod safetensors;
 #[cfg(test)]
 mod test_util;
+mod vocab;
 mod weights;
 
 use config::{ATTN_HEAD_DIM, LAYERS};
-use head::HeadOutputs;
+use head::{top_candidates, HeadOutputs};
 use layer::{AttentionOutputs, TokenOutputs};
 use linear_attention::HEAD_DIM;
 use serde_json::{json, Map, Value};
 use std::{error::Error, path::Path};
+use vocab::Vocab;
 use weights::WeightSource;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--layers=N] [--head] [checkpoint_dir]
+const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--layers=N] [--head] [--top=N [--all-positions]] [checkpoint_dir]
   --tokens=A,B,C  the token IDs of the sequence (default: 7)
   --layers=N      run the first N layers and print the last one (default: 1)
   --head          after the 40 layers run the model head (needs --layers=40) and print the
                   next-token logits instead of the layer
+  --top=N         run the head (needs --layers=40) and print, instead of the JSON, a readable
+                  table of the N most likely next tokens (1 to 248320) with logit and probability
+  --all-positions with --top: print the table for every position, not only the last
   checkpoint_dir  read the weights from a full checkpoint instead of data/
   output: a JSON array with one object per position of the last layer, with the keys
   mixed, <attention keys>, inject, streams, moe_input, moe_inject, router_logits, expert_ids,
@@ -50,6 +55,10 @@ struct Options {
     layers: usize,
     /// Run the model head after the last layer (only with all 40 layers).
     head: bool,
+    /// Print this many candidates as text instead of the JSON (implies `head`).
+    top: Option<usize>,
+    /// With `top`: one table per position instead of the last one only.
+    all_positions: bool,
     /// Checkpoint directory; `None` means the local extracts.
     dir: Option<String>,
 }
@@ -62,6 +71,8 @@ impl Options {
         let mut tokens = None;
         let mut layers = 1;
         let mut head = false;
+        let mut top = None;
+        let mut all_positions = false;
         for flag in &flags {
             if let Some(list) = flag.strip_prefix("--tokens=") {
                 let ids = list.split(',').map(|id| id.parse());
@@ -73,11 +84,29 @@ impl Options {
                 }
             } else if flag == "--head" {
                 head = true;
+            } else if let Some(count) = flag.strip_prefix("--top=") {
+                let count: usize = count.parse()?;
+                if !(1..=head::VOCAB).contains(&count) {
+                    return Err(format!("--top must be between 1 and {}\n{USAGE}", head::VOCAB).into());
+                }
+                top = Some(count);
+            } else if flag == "--all-positions" {
+                all_positions = true;
             } else {
                 return Err(format!("unknown flag {flag}\n{USAGE}").into());
             }
         }
 
+        if top.is_some() && layers != LAYERS {
+            return Err(format!(
+                "--top needs --layers={LAYERS} (it runs the head on the last layer)\n{USAGE}"
+            )
+            .into());
+        }
+        if all_positions && top.is_none() {
+            return Err(format!("--all-positions needs --top\n{USAGE}").into());
+        }
+        let head = head || top.is_some();
         if head && layers != LAYERS {
             return Err(format!(
                 "--head needs --layers={LAYERS} (the head reads the last layer)\n{USAGE}"
@@ -94,6 +123,8 @@ impl Options {
             tokens: tokens.unwrap_or(vec![7]),
             layers,
             head,
+            top,
+            all_positions,
             dir,
         })
     }
@@ -179,6 +210,53 @@ fn head_json(out: &HeadOutputs) -> Value {
     })
 }
 
+/// Prints the readable table of the candidates for the next token after each
+/// requested position: the last one, or all of them with `--all-positions`.
+/// Without the vocabulary file only the ids are shown.
+fn print_top(options: &Options, heads: &[HeadOutputs], n: usize) {
+    let vocab = match Vocab::load(&Vocab::default_path()) {
+        Ok(vocab) => Some(vocab),
+        Err(_) => {
+            eprintln!(
+                "vocabulary not found: run `tools/.venv/bin/python -I tools/tokens.py \"the sky is\"` to download it"
+            );
+            None
+        }
+    };
+    // Text of a token, quoted with {:?} so that spaces, newlines and control characters show.
+    let text = |id: usize| match &vocab {
+        Some(v) if id < v.len() => format!("{:?}", v.decode(id)),
+        Some(v) => v.decode(id),
+        None => String::new(),
+    };
+    let ids: Vec<String> = options.tokens.iter().map(|id| id.to_string()).collect();
+    match &vocab {
+        Some(v) => println!("prompt: {:?}  (tokens {})", v.decode_all(&options.tokens), ids.join(", ")),
+        None => println!("prompt: tokens {}", ids.join(", ")),
+    }
+    let first = if options.all_positions { 0 } else { heads.len() - 1 };
+    for position in first..heads.len() {
+        if options.all_positions {
+            let seen = &options.tokens[..=position];
+            match &vocab {
+                Some(v) => println!("after {:?}:", v.decode_all(seen)),
+                None => println!("after {} token(s):", seen.len()),
+            }
+        }
+        println!("next token candidates:");
+        for (rank, c) in top_candidates(&heads[position].logits, n).iter().enumerate() {
+            println!(
+                "{:4}. id {:6}  {:<14} logit {:.4}  p {:.2}%",
+                rank + 1,
+                c.id,
+                text(c.id),
+                c.logit,
+                c.prob * 100.0
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let options = Options::parse(std::env::args().skip(1))?;
     let mut source = match &options.dir {
@@ -192,6 +270,10 @@ fn main() -> Result<()> {
         let heads = head::run_head(&mut source, &streams)?;
         // The prediction for the token that follows the prompt is the last position's.
         let next = heads.last().expect("at least one token").next_token();
+        if let Some(n) = options.top {
+            print_top(&options, &heads, n);
+            return Ok(());
+        }
         eprintln!("next token: {next}");
         heads.iter().map(head_json).collect()
     } else {
@@ -246,6 +328,23 @@ mod tests {
         let message = |args: &[&str]| parse(args).err().unwrap().to_string();
         assert!(message(&["--head"]).contains("--head needs --layers=40"));
         assert!(message(&["--head", "--layers=3"]).contains("--head needs --layers=40"));
+    }
+
+    #[test]
+    fn parses_top_and_all_positions() {
+        let message = |args: &[&str]| parse(args).err().unwrap().to_string();
+        // --top implies the head.
+        let o = parse(&["--layers=40", "--top=5"]).unwrap();
+        assert_eq!((o.top, o.head, o.all_positions), (Some(5), true, false));
+        let o = parse(&["--layers=40", "--top=248320", "--all-positions"]).unwrap();
+        assert_eq!((o.top, o.all_positions), (Some(248_320), true));
+        assert_eq!(parse(&["--layers=40"]).unwrap().top, None);
+        assert!(message(&["--top=5"]).contains("--top needs --layers=40"));
+        assert!(message(&["--top=5", "--layers=2"]).contains("--top needs --layers=40"));
+        for bad in ["--top=0", "--top=248321", "--top=x", "--top="] {
+            assert!(parse(&["--layers=40", bad]).is_err(), "{bad}");
+        }
+        assert!(message(&["--layers=40", "--all-positions"]).contains("--all-positions needs --top"));
     }
 
     #[test]

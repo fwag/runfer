@@ -279,6 +279,31 @@ jq '.[2] | {next_token, top_ids, top_logits}' target/scratch/head.json
 `' blue'` (6105) è quarto. Tempo e memoria misurati: circa 17 s e 285 MB di picco per i 40 layer più la testa
 sui 3 token (il picco resta quello di un layer, la testa non lo supera).
 
+#### Il risultato leggibile: `--top=N`
+Il JSON da 14 MB non è comodo da leggere. `--top=N` (implica la testa, quindi serve `--layers=40`; N da 1 a 248320)
+stampa invece una tabella con gli N candidati più probabili per il token dopo il prompt: id, testo, logit e
+probabilità (softmax dei logit su tutto il vocabolario, in f64 con sottrazione del massimo).
+```sh
+cargo run --release -- --layers=40 --top=10 --tokens=1719,12515,369
+```
+```
+prompt: "the sky is"  (tokens 1719, 12515, 369)
+next token candidates:
+   1. id    279  " the"         logit 15.9049  p 11.36%
+   2. id    524  " not"         logit 15.2610  p 5.97%
+   3. id    264  " a"           logit 15.0761  p 4.96%
+   4. id   6105  " blue"        logit 14.8910  p 4.12%
+   5. id  15218  " falling"     logit 14.7567  p 3.60%
+   ...
+```
+Con `--all-positions` (solo insieme a `--top`) la tabella è stampata per ogni posizione, preceduta da
+`after "the":`, `after "the sky":`, ... (cosa prevede il modello dopo ogni prefisso del prompt).
+Il testo dei token viene da `tools/.cache/tiktoken.model` (`src/vocab.rs`; una riga per token: `<base64> <id>`).
+Il file si scarica con `tools/.venv/bin/python -I tools/tokens.py "the sky is"`; se manca, Rust stampa solo gli id e
+un suggerimento su stderr (non scarica nulla). Il testo è mostrato con la notazione `{:?}` (spazi, a capo e
+caratteri di controllo visibili); un token che da solo non è UTF-8 valido (carattere multibyte spezzato) appare come
+U+FFFD, e gli id oltre la fine del file sono token speciali, stampati `<special ID>`.
+
 `lm_head` (970 MB in BF16) non si carica mai per intero in FP32 (sarebbero 2 GB): `Shard::read_rows` /
 `WeightSource::rows` leggono un intervallo di righe, `head::run_head` ne legge 16384 alla volta (128 MB in FP32) e
 applica ogni blocco ai vettori `hidden` di tutte le posizioni, così il file si legge una volta sola.
@@ -300,8 +325,9 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 `cargo run --release | jq '.[0].decay[0]'` mostra il decadimento della testa 0 del token 7.
 
 ## Struttura del codice
-- `src/main.rs`: CLI (`Options`, con `--tokens`, `--layers` e `--head`) e output JSON dell'ultimo layer eseguito; chiama `model::forward`.
+- `src/main.rs`: CLI (`Options`, con `--tokens`, `--layers`, `--head`, `--top` e `--all-positions`) e output JSON dell'ultimo layer eseguito; chiama `model::forward`.
 - `src/head.rs`: la testa del modello: `HeadWeights` (il mixer finale), `final_mix`, `run_head` (mixer + `lm_head` a blocchi di righe, per tutte le posizioni), `chunked_logits`, `top_k`, `HeadOutputs`. Attivata da `--head` in `main.rs`.
+- `src/vocab.rs`: `Vocab`, il vocabolario (`tools/.cache/tiktoken.model`): `load`, `parse`, `decode`, `decode_all`, con un decodificatore base64 scritto a mano. Usato da `--top`.
 - `src/model.rs`: `forward(src, tokens, layers)`, l'esecuzione layer per layer. L'ordine è "layer-major": un layer elabora tutti i token, poi viene scartato e si carica il successivo, così in memoria ci sono i pesi di un solo layer alla volta (la VM ha 7 GB di RAM e i 40 layer in FP32 non ci stanno). Restituisce le uscite per layer e per token.
 - `src/config.rs`: costanti del modello condivise da più moduli (`WIDTH`, `STREAMS`, `RMS_NORM_EPS`, `LAYERS`, `FULL_ATTENTION_INTERVAL`, quelle della full attention: `ATTN_HEADS`, `KV_HEADS`, `ATTN_HEAD_DIM`, `ROPE_THETA`, `ROTARY_DIM`, `INDEXER_BUDGET`, e quelle del PLE: `NGRAM_SIZE`, `HEADS_PER_NGRAM`, `EOS_TOKEN`,
   `PLE_CONV_KERNEL`, `PLE_CONV_DILATION`, `SPLIT_NGRAM_PARTS`, `NGRAM_VOCAB_DIVISOR`, `PLE_LAYER`),
