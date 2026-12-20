@@ -46,6 +46,13 @@ data/golden_sky_layer{k}.safetensors otherwise). `--report-experts FILE` stops
 after the router of the last layer and writes its expert IDs (and which are
 missing from the cache) as JSON; nothing else is written.
 
+Model head: `--head` (only with --layers 40) runs, after layer 39, the real
+Qwen4MoeTextGatedResidual(config, use_combine=False) (the final hyper-connection mixer;
+there is no separate final norm) and lm_head (untied, 248320 x 2048 BF16, 1 GB). The
+logits are computed by row chunks of lm_head so that no FP32 copy of it (2 GB) exists.
+Inputs: CACHE/head.safetensors and CACHE/lm_head.safetensors (tools/prepare_head.py).
+Output: data/golden_sky_head.safetensors (--head-out).
+
 Usage examples:
     tools/.venv/bin/python -I tools/reference.py --tokens 1719,12515,369 --layers 3 --golden-layers 0,1,2
 
@@ -57,7 +64,9 @@ It is set to "eager" explicitly below, and the oracle asserts it.
 import argparse
 import gc
 import json
+import importlib.util
 import math
+import resource
 from pathlib import Path
 
 import torch
@@ -618,6 +627,85 @@ def write_router_report(path, layer_idx, sequence, hooks, extracted):
     Path(path).write_text(json.dumps(report, indent=1))
 
 
+MIXER = "model.language_model.hyper_connection_mixer."
+LM_HEAD = "lm_head.weight"
+LM_HEAD_CHUNK = 16384
+
+
+def load_by_path(name):
+    """`python -I` does not put this directory on sys.path: load a sibling script by path."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def decode_token(encoding, token):
+    """Text of one token ID; IDs outside the tiktoken vocabulary (special tokens) are shown as such."""
+    try:
+        return encoding.decode_single_token_bytes(token).decode("utf-8", errors="replace")
+    except KeyError:
+        return f"<special {token}>"
+
+
+def run_head(config, streams, sequence, cache, out):
+    """Final mixer + lm_head on streams [1, seq, 8192] (the output of the last layer)."""
+    import torch.nn.functional as F
+    # The streams fed to the mixer must be the golden of layer 39, bit for bit.
+    last_golden = ROOT / f"data/golden_sky_layer{config.num_hidden_layers - 1}.safetensors"
+    if last_golden.exists() and sequence == [1719, 12515, 369]:
+        with safe_open(last_golden, "pt") as f:
+            assert torch.equal(streams[0], f.get_tensor("layer_out")), "mixer input != golden layer_out"
+        print(f"mixer input equals {last_golden.name} layer_out (torch.equal)")
+    for name in ("head", "lm_head"):
+        if not (cache / f"{name}.safetensors").exists():
+            raise SystemExit(f"{cache / (name + '.safetensors')} is missing: run tools/prepare_head.py")
+    weights = {k: v.float() for k, v in load_file(cache / "head.safetensors").items()}
+    mixer = ref.Qwen4MoeTextGatedResidual(config, use_combine=False)
+    assert mixer.block_inject_weight is None
+    mixer = load_module(mixer, weights, MIXER, set())
+    with torch.no_grad():
+        hidden = mixer(streams)[0]                        # [seq, 2048]
+    assert hidden.shape == (len(sequence), config.hidden_size), hidden.shape
+
+    vocab = config.vocab_size
+    logits = torch.empty(len(sequence), vocab)
+    with safe_open(cache / "lm_head.safetensors", "pt") as f:
+        weight = f.get_slice(LM_HEAD)
+        assert weight.get_shape() == [vocab, config.hidden_size], weight.get_shape()
+        with torch.no_grad():
+            for start in range(0, vocab, LM_HEAD_CHUNK):
+                stop = min(start + LM_HEAD_CHUNK, vocab)
+                rows = weight[start:stop].float()         # BF16 -> FP32 without loss
+                logits[:, start:stop] = F.linear(hidden, rows)
+                if start == 0:
+                    # Justify the chunking: a real nn.Linear on the same rows gives the same bits.
+                    linear = torch.nn.Linear(config.hidden_size, stop - start, bias=False)
+                    linear.weight.data = rows
+                    assert torch.equal(linear(hidden), logits[:, start:stop]), "chunk != nn.Linear"
+                    print(f"lm_head chunk of {stop - start} rows equals nn.Linear (torch.equal)")
+                del rows
+    top_logits, top_ids = logits.topk(10, dim=-1)         # descending
+    save_file({"hidden": hidden.contiguous(), "logits": logits, "top_ids": top_ids.contiguous(),
+               "top_logits": top_logits.contiguous()}, out,
+              metadata={"sequence": json.dumps(sequence), "source": "transformers qwen4_moe, CPU FP32"})
+    print("wrote", out.relative_to(ROOT), f"({out.stat().st_size / 2**20:.1f} MB)")
+
+    encoding = load_by_path("tokens").build_encoding()
+    probs = logits.softmax(dim=-1)
+    for pos, token in enumerate(sequence):
+        print(f"position {pos} (input token {token} {decode_token(encoding, token)!r}), top 10:")
+        for rank in range(10):
+            t = top_ids[pos, rank].item()
+            print(f"  {rank + 1:2d}. id {t:6d} {decode_token(encoding, t)!r:18s} "
+                  f"logit {top_logits[pos, rank].item():9.4f}  p {probs[pos, t].item():.6f}")
+        print(f"  margin top1 - top2: {(top_logits[pos, 0] - top_logits[pos, 1]).item():.4f}")
+    next_id = top_ids[-1, 0].item()
+    print(f"next token after {sequence}: id {next_id} {decode_token(encoding, next_id)!r}"
+          f"  (' blue' = 6105: {'yes' if next_id == 6105 else 'NO'})")
+    print(f"peak RSS: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.0f} MB")
+
+
 def save_golden(golden, out, sequence):
     save_file(golden, out, metadata={"sequence": json.dumps(sequence),
                                      "source": "transformers qwen4_moe, CPU FP32"})
@@ -647,6 +735,10 @@ def main():
                         help="layers whose golden file is written, e.g. 0,1 (default: the last)")
     parser.add_argument("--report-experts", metavar="FILE", default=None,
                         help="stop after the router of the last layer and write its expert IDs as JSON")
+    parser.add_argument("--head", action="store_true",
+                        help="after the last layer run the final mixer and lm_head (needs --layers 40)")
+    parser.add_argument("--head-out", default="data/golden_sky_head.safetensors",
+                        help="golden file of the head (default data/golden_sky_head.safetensors)")
     parser.add_argument("--print-ngram-specs", action="store_true",
                         help="print the extract.py specs of the n-gram rows of the PLE layer and exit")
     args = parser.parse_args()
@@ -665,6 +757,8 @@ def main():
         return
     if not 1 <= args.layers <= config.num_hidden_layers:
         raise SystemExit(f"--layers must be in 1..{config.num_hidden_layers}")
+    if args.head and args.layers != config.num_hidden_layers:
+        raise SystemExit(f"--head needs --layers {config.num_hidden_layers}")
     last = args.layers - 1
     golden_layers = [last] if args.golden_layers is None else args.golden_layers
     assert all(0 <= k <= last for k in golden_layers), f"--golden-layers must be within 0..{last}"
@@ -736,6 +830,8 @@ def main():
         streams = hooks["layer_out"].detach().clone()     # [1, seq, 8192]
         del layer, hooks, golden, weights
         gc.collect()
+    if args.head:
+        run_head(config, streams, sequence, cache, ROOT / args.head_out)
 
 
 if __name__ == "__main__":

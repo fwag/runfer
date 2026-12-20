@@ -244,6 +244,25 @@ file oracolo: `ngram_rows` [16] (interi, le righe globali della tabella), `ple_e
   pesano 41 GB. Il percorso `Checkpoint` del PLE (nomi dei tensori shard, riga globale -> shard e riga locale)
   è coperto dal test unitario della mappa, non da una prova end to end.
 
+## La testa del modello (mixer finale e `lm_head`)
+Dopo il layer 39 non c'è una norma finale separata: `hyper_connection_mixer` è un `Qwen4MoeTextGatedResidual`
+senza il ramo di iniezione (`use_combine=False`). Fa `hc_norm` sui 4 stream (8192), poi
+`sigmoid(up(silu(down(x) / 4)))` come peso per ogni stream e ne restituisce la media pesata: `hidden` [2048].
+Il `lm_head` è `nn.Linear(2048, 248320, bias=False)` con peso proprio (`tie_word_embeddings` è falso): 1 GB in BF16,
+quindi l'oracolo calcola i logit a blocchi di 16384 righe (conversione in FP32 per blocco, 2 GB evitati) e
+verifica su un blocco che un vero `nn.Linear` dia gli stessi bit. Picco di memoria dell'oracolo: 1.8 GB.
+
+Preparazione (richiede i 40 layer già pronti): `tools/.venv/bin/python -I tools/prepare_head.py` scarica
+`data/cache/head.safetensors` (8 MB) e `data/cache/lm_head.safetensors` (970 MB), poi esegue
+`tools/reference.py --layers 40 --head` e scrive `data/golden_sky_head.safetensors` (`hidden`, `logits`,
+`top_ids`, `top_logits`). Nella stessa esecuzione verifica che lo stream in ingresso al mixer sia identico
+(`torch.equal`) al `layer_out` del golden del layer 39 e che il golden del layer 39 rigenerato sia identico a quello
+in `data/`. Dura circa 40 s.
+
+Risultato per "the sky is" (posizione 2): il token previsto è `' the'` (id 279, logit 15.90, p 0.114), **non**
+`' blue'`. Margine top1 - top2 (`' not'`, 15.26): 0.644. Seguono `' a'` (15.08), `' blue'` (id 6105, 14.89,
+p 0.041, quarto), `' falling'`, `' dark'`. Posizione 0: `'-dom'` (11.59); posizione 1: `'.'` (16.36, margine 0.274 su `','`).
+
 ## Coefficienti della Gated DeltaNet
 Le chiavi `log_decay`, `decay` e `beta` hanno 32 valori ciascuna, uno per testa V. Da non confondere con il gate di `hyper_mix` (prima `first_gate`), che mescola i
 quattro stream. Formule del riferimento: `beta = sigmoid(in_proj_b · mixed)` e
