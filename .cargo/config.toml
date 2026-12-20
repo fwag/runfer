@@ -1,0 +1,7 @@
+# Build for the development machine: AMD Ryzen 7 PRO 7840U (Zen 4), both the
+# host and the VM. Enables AVX-512 (incl. BF16 and VNNI) for the compiler's
+# auto-vectorization. A binary built this way does not run on CPUs without
+# these extensions (e.g. older Intel/AMD, or the Xeons of a V100 server):
+# remove this file or override with RUSTFLAGS="" to build a portable binary.
+[build]
+rustflags = ["-C", "target-cpu=znver4"]
