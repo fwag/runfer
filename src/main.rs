@@ -1,5 +1,6 @@
 mod config;
 mod full_attention;
+mod head;
 mod hyper_connection;
 mod layer;
 mod linear_attention;
@@ -12,7 +13,8 @@ mod safetensors;
 mod test_util;
 mod weights;
 
-use config::ATTN_HEAD_DIM;
+use config::{ATTN_HEAD_DIM, LAYERS};
+use head::HeadOutputs;
 use layer::{AttentionOutputs, TokenOutputs};
 use linear_attention::HEAD_DIM;
 use serde_json::{json, Map, Value};
@@ -21,9 +23,11 @@ use weights::WeightSource;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--layers=N] [checkpoint_dir]
+const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--layers=N] [--head] [checkpoint_dir]
   --tokens=A,B,C  the token IDs of the sequence (default: 7)
   --layers=N      run the first N layers and print the last one (default: 1)
+  --head          after the 40 layers run the model head (needs --layers=40) and print the
+                  next-token logits instead of the layer
   checkpoint_dir  read the weights from a full checkpoint instead of data/
   output: a JSON array with one object per position of the last layer, with the keys
   mixed, <attention keys>, inject, streams, moe_input, moe_inject, router_logits, expert_ids,
@@ -33,7 +37,10 @@ const USAGE: &str = "usage: qwen-first-gate [--tokens=A,B,C] [--layers=N] [check
   are q_proj_query, gate, query, key, value, query_rope, key_rope, attn_weights, core_attn_out,
   gated, attn_out.
   The PLE layer (layer 1) also has ngram_rows, ple_embedding, ple_key_proj, ple_key, ple_value,
-  ple_query, ple_gate, ple_conv_input, ple_conv, ple_out, ple_streams";
+  ple_query, ple_gate, ple_conv_input, ple_conv, ple_out, ple_streams.
+  With --head the output is instead a JSON array with one object per position with the keys
+  hidden, logits, top_ids, top_logits, next_token (the id with the highest logit), and stderr
+  gets one line with the next token of the last position.";
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -41,6 +48,8 @@ struct Options {
     tokens: Vec<usize>,
     /// How many layers to run; the output is that of the last one.
     layers: usize,
+    /// Run the model head after the last layer (only with all 40 layers).
+    head: bool,
     /// Checkpoint directory; `None` means the local extracts.
     dir: Option<String>,
 }
@@ -52,6 +61,7 @@ impl Options {
             args.partition(|arg| arg.starts_with("--"));
         let mut tokens = None;
         let mut layers = 1;
+        let mut head = false;
         for flag in &flags {
             if let Some(list) = flag.strip_prefix("--tokens=") {
                 let ids = list.split(',').map(|id| id.parse());
@@ -61,9 +71,18 @@ impl Options {
                 if layers == 0 {
                     return Err(format!("--layers must be at least 1\n{USAGE}").into());
                 }
+            } else if flag == "--head" {
+                head = true;
             } else {
                 return Err(format!("unknown flag {flag}\n{USAGE}").into());
             }
+        }
+
+        if head && layers != LAYERS {
+            return Err(format!(
+                "--head needs --layers={LAYERS} (the head reads the last layer)\n{USAGE}"
+            )
+            .into());
         }
 
         let dir = match positional.as_slice() {
@@ -74,6 +93,7 @@ impl Options {
         Ok(Self {
             tokens: tokens.unwrap_or(vec![7]),
             layers,
+            head,
             dir,
         })
     }
@@ -147,6 +167,18 @@ fn position_json(out: &TokenOutputs) -> Value {
     Value::Object(map)
 }
 
+/// The JSON object of one position of the head. The keys are named like the
+/// tensors of data/golden_sky_head.safetensors, plus `next_token`.
+fn head_json(out: &HeadOutputs) -> Value {
+    json!({
+        "hidden": out.hidden,
+        "logits": out.logits,
+        "top_ids": out.top_ids,
+        "top_logits": out.top_logits,
+        "next_token": out.next_token(),
+    })
+}
+
 fn main() -> Result<()> {
     let options = Options::parse(std::env::args().skip(1))?;
     let mut source = match &options.dir {
@@ -155,7 +187,16 @@ fn main() -> Result<()> {
     };
     let outputs = model::forward(&mut source, &options.tokens, options.layers)?;
     let last = outputs.last().expect("--layers is at least 1");
-    let positions: Vec<Value> = last.iter().map(position_json).collect();
+    let positions: Vec<Value> = if options.head {
+        let streams: Vec<Vec<f32>> = last.iter().map(|out| out.layer_out.clone()).collect();
+        let heads = head::run_head(&mut source, &streams)?;
+        // The prediction for the token that follows the prompt is the last position's.
+        let next = heads.last().expect("at least one token").next_token();
+        eprintln!("next token: {next}");
+        heads.iter().map(head_json).collect()
+    } else {
+        last.iter().map(position_json).collect()
+    };
 
     println!("{}", Value::Array(positions));
     Ok(())
@@ -195,7 +236,16 @@ mod tests {
             (2, vec![1, 2], Some("dir".into()))
         );
         assert!(parse(&["--layers=0"]).is_err());
+        assert!(!parse(&["--layers=40"]).unwrap().head);
         assert!(parse(&["--layers=x"]).is_err());
+    }
+
+    #[test]
+    fn head_needs_all_the_layers() {
+        assert!(parse(&["--layers=40", "--head"]).unwrap().head);
+        let message = |args: &[&str]| parse(args).err().unwrap().to_string();
+        assert!(message(&["--head"]).contains("--head needs --layers=40"));
+        assert!(message(&["--head", "--layers=3"]).contains("--head needs --layers=40"));
     }
 
     #[test]

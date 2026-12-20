@@ -5,7 +5,7 @@
 //! The weight groups follow the branches of the computation:
 //!   embedding ─ initial_streams ─► 4 streams
 //!   streams ─ ple_step (layer 1 only, see ple.rs) ─► streams + PLE output
-//!   streams ─ hyper_mix (HyperConnWeights) ─► mixed, normalized streams
+//!   streams ─ hyper_mix (MixWeights) ─► mixed, normalized streams
 //!   mixed ─ linear attention (linear_attention.rs) or full attention
 //!           (full_attention.rs) ─► attn_out
 //!   normalized ─ injection_weights ─► inject
@@ -150,7 +150,7 @@ impl Layer {
             _ => None,
         };
         let streams = ple.as_ref().map_or(streams, |p| &p.streams);
-        let HyperMix { mixed, normalized } = hyper_mix(streams, &self.hyper);
+        let HyperMix { mixed, normalized } = hyper_mix(streams, &self.hyper.mix);
         let attention = match (&self.attention, &mut state.attention) {
             (Attention::Linear(w), AttentionState::Linear(s)) => {
                 AttentionOutputs::Linear(linear_attention_step(w, &mixed, s))
@@ -167,7 +167,7 @@ impl Layer {
         let HyperMix {
             mixed: moe_input,
             normalized: moe_normalized,
-        } = hyper_mix(&streams, &self.mlp_hyper);
+        } = hyper_mix(&streams, &self.mlp_hyper.mix);
         let moe_inject = injection_weights(&moe_normalized, &self.mlp_hyper);
         let moe = moe_step(&self.moe, src, &moe_input)?;
         let layer_out = reinject(&streams, &moe.moe_out, &moe_inject);
@@ -195,6 +195,7 @@ impl Layer {
 mod tests {
     use super::*;
     use crate::config::{ATTN_HEADS, STREAMS, WIDTH};
+    use crate::head::{run_head, HeadOutputs, TOP, VOCAB};
     use crate::hyper_connection::initial_streams;
     use crate::linear_attention::{HEAD_DIM, V_DIM, V_HEADS};
     use crate::moe::{EXPERTS, TOP_K};
@@ -757,6 +758,90 @@ mod tests {
         assert!(failures.is_empty(), "isolated layers failing the oracle: {failures:?}");
     }
 
+    // --- The model head against the oracle ----------------------------------
+
+    fn head_golden_path() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("data/golden_sky_head.safetensors")
+    }
+
+    /// The head data (golden file and the two cache extracts) is not
+    /// versioned, like that of the layers: without it the tests skip.
+    fn head_available() -> bool {
+        let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/cache");
+        let present = head_golden_path().exists()
+            && ["head", "lm_head"]
+                .iter()
+                .all(|name| cache.join(format!("{name}.safetensors")).exists());
+        if !present {
+            println!("SKIPPED: the head data is missing, run tools/prepare_head.py");
+        }
+        present
+    }
+
+    /// Compares hidden, logits and top_logits with the golden file within the
+    /// usual tolerance; top_ids and the argmax must match exactly. Also prints
+    /// the gaps between adjacent logits of the top 10: an exact top-10 check
+    /// is only as robust as the smallest gap is large compared with the error.
+    fn compare_head(label: &str, heads: &[HeadOutputs]) -> Report {
+        let mut golden = Shard::open(&head_golden_path()).unwrap();
+        let mut report = Report {
+            label: label.to_string(),
+            keys: vec![
+                KeyStats::new("hidden"),
+                KeyStats::new("logits"),
+                KeyStats::new("top_logits"),
+            ],
+            exact_failures: Vec::new(),
+        };
+        let hidden = golden.read("hidden").unwrap().data;
+        let logits = golden.read("logits").unwrap().data;
+        let top_logits = golden.read("top_logits").unwrap().data;
+        let top_ids = golden.read_i64("top_ids").unwrap().data;
+        for (i, head) in heads.iter().enumerate() {
+            report.keys[0].add(&head.hidden, &hidden[i * WIDTH..][..WIDTH]);
+            report.keys[1].add(&head.logits, &logits[i * VOCAB..][..VOCAB]);
+            report.keys[2].add(&head.top_logits, &top_logits[i * TOP..][..TOP]);
+            let expected = &top_ids[i * TOP..][..TOP];
+            let actual: Vec<i64> = head.top_ids.iter().map(|&t| t as i64).collect();
+            if actual != expected {
+                report.exact_failures.push(format!("position {i} top_ids {actual:?} vs {expected:?}"));
+            }
+            if head.next_token() as i64 != expected[0] {
+                report.exact_failures.push(format!("position {i} argmax"));
+            }
+            let gaps = top_logits[i * TOP..][..TOP].windows(2).map(|w| w[0] - w[1]);
+            println!(
+                "{label}: position {i} argmax {} (golden {}), smallest gap in the top {TOP}: {:.3e}",
+                head.next_token(),
+                expected[0],
+                gaps.fold(f32::INFINITY, f32::min)
+            );
+        }
+        report
+    }
+
+    /// The head alone, fed with the golden `layer_out` of layer 39.
+    #[test]
+    fn head_isolated_matches_the_oracle() {
+        if !head_available() || !golden_path(LAYERS - 1).exists() {
+            return;
+        }
+        let input = Shard::open(&golden_path(LAYERS - 1))
+            .unwrap()
+            .read("layer_out")
+            .unwrap()
+            .data;
+        let streams: Vec<Vec<f32>> = input.chunks_exact(STREAMS * WIDTH).map(<[f32]>::to_vec).collect();
+        let mut source = WeightSource::extracts().unwrap();
+        let heads = run_head(&mut source, &streams).unwrap();
+        let report = compare_head("head isolated", &heads);
+        println!("{}", report.summary());
+        report.print_table();
+        assert!(report.is_ok(), "{}", report.summary());
+        // The oracle's answer for "the sky is".
+        assert_eq!(heads[2].next_token(), 279);
+    }
+
     #[test]
     fn all_prepared_layers_end_to_end_match_the_oracle() {
         // One forward pass over layers 0..=K, K being the deepest layer such
@@ -782,5 +867,18 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "end-to-end layers failing the oracle: {failures:?}");
+
+        // With all 40 layers, the head runs on our own output of the last one.
+        if deepest == LAYERS - 1 && head_available() {
+            let streams: Vec<Vec<f32>> = outputs[deepest]
+                .iter()
+                .map(|out| out.layer_out.clone())
+                .collect();
+            let heads = run_head(&mut source, &streams).unwrap();
+            let report = compare_head("head end to end", &heads);
+            println!("{}", report.summary());
+            report.print_table();
+            assert!(report.is_ok(), "{}", report.summary());
+        }
     }
 }

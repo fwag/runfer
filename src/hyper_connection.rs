@@ -7,7 +7,7 @@
 //! every stream with its own weight.
 //!
 //!   embedding ─ initial_streams ─► 4 streams
-//!   streams ─ hyper_mix (HyperConnWeights) ─► mixed, normalized streams
+//!   streams ─ hyper_mix (MixWeights) ─► mixed, normalized streams
 //!   normalized ─ injection_weights ─► inject
 //!   streams, block_out, inject ─ reinject ─► new streams
 //!
@@ -21,18 +21,19 @@ use crate::Result;
 
 const RANK: usize = 256; // hc_lowrank
 
-/// Weights of the gate that combines the four residual streams (GatedResidual).
-pub struct HyperConnWeights {
-    pub norm: Vec<f32>,   // [STREAMS × WIDTH]
-    pub down: Vec<f32>,   // [RANK, STREAMS × WIDTH]
-    pub up: Vec<f32>,     // [STREAMS × WIDTH, RANK]
-    pub inject: Vec<f32>, // [STREAMS, STREAMS × WIDTH] block_inject_weight
+/// The weights that combine the four residual streams into one vector (the
+/// `hyper_mix` part of Qwen4MoeTextGatedResidual). The final mixer of the
+/// model head has exactly these and nothing else, so they are a struct of
+/// their own, reused by `HyperConnWeights` and by `head.rs`.
+pub struct MixWeights {
+    pub norm: Vec<f32>, // [STREAMS × WIDTH]
+    pub down: Vec<f32>, // [RANK, STREAMS × WIDTH]
+    pub up: Vec<f32>,   // [STREAMS × WIDTH, RANK]
 }
 
-impl HyperConnWeights {
-    /// `prefix` is the full tensor name prefix of one gate, ending with a dot:
-    /// `<layer>.attn_hyper_connection.` (before the attention block) or
-    /// `<layer>.mlp_hyper_connection.` (before the MoE block). The class is the same.
+impl MixWeights {
+    /// `prefix` is the full tensor name prefix ending with a dot, e.g.
+    /// `model.language_model.hyper_connection_mixer.`.
     pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
         let full = STREAMS * WIDTH;
         Ok(Self {
@@ -45,9 +46,27 @@ impl HyperConnWeights {
                 &format!("{prefix}input_mix_weight_up.weight"),
                 &[full, RANK],
             )?,
+        })
+    }
+}
+
+/// Weights of the gate of a layer (GatedResidual): the mix of the four streams
+/// plus the weights that say how much of the block output each stream receives.
+pub struct HyperConnWeights {
+    pub mix: MixWeights,
+    pub inject: Vec<f32>, // [STREAMS, STREAMS × WIDTH] block_inject_weight
+}
+
+impl HyperConnWeights {
+    /// `prefix` is the full tensor name prefix of one gate, ending with a dot:
+    /// `<layer>.attn_hyper_connection.` (before the attention block) or
+    /// `<layer>.mlp_hyper_connection.` (before the MoE block). The class is the same.
+    pub fn load(src: &mut WeightSource, prefix: &str) -> Result<Self> {
+        Ok(Self {
+            mix: MixWeights::load(src, prefix)?,
             inject: src.tensor(
                 &format!("{prefix}block_inject_weight.weight"),
-                &[STREAMS, full],
+                &[STREAMS, STREAMS * WIDTH],
             )?,
         })
     }
@@ -67,7 +86,7 @@ pub struct HyperMix {
 
 /// Reference: Qwen4MoeTextGatedResidual. Combines the four streams into a
 /// single vector `mixed`, the input of the attention block.
-pub fn hyper_mix(streams: &[f32], w: &HyperConnWeights) -> HyperMix {
+pub fn hyper_mix(streams: &[f32], w: &MixWeights) -> HyperMix {
     assert_eq!(streams.len(), STREAMS * WIDTH);
     // hc_norm: each stream is divided by its own rms, then scaled by (1 + weight).
     let normalized = group_rms_norm(streams, &w.norm, WIDTH, RMS_NORM_EPS);

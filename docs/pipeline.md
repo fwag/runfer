@@ -37,6 +37,18 @@ flowchart TD
     classDef future stroke-dasharray: 5 5
 ```
 
+Dopo il layer 39 c'è la testa del modello (`src/head.rs`, `--head`): niente norma finale separata, ma un
+mixer finale (la stessa `hyper_mix`, senza iniezione) e il `lm_head`, che dà un punteggio (logit) a ogni token
+del vocabolario. Il `lm_head` si legge a blocchi di righe, applicati a tutte le posizioni.
+
+```mermaid
+flowchart TD
+    l39(["layer_out del layer 39<br/>streams [8192]"]) --> fm["final_mix<br/>hyper_mix con MixWeights<br/>(hyper_connection_mixer)"]
+    fm -->|"hidden [2048]"| lm["lm_head a blocchi di 16384 righe<br/>(BF16 -> f32 per blocco)"]
+    lm -->|"logits [248320]"| tk["top_k<br/>argmax = next_token"]
+    tk --> nt(["top_ids, top_logits [10]"])
+```
+
 Nei layer diversi dal primo, `ini` è l'uscita del layer precedente (`model::forward`
 passa `layer_out` al layer successivo) e il blocco PLE non c'è.
 
@@ -119,7 +131,8 @@ flowchart TD
 ## Hyper connection: hyper_mix, injection_weights, reinject (src/hyper_connection.rs)
 
 Stesse funzioni per `attn_hyper` e `mlp_hyper`, cambiano solo i pesi
-(`HyperConnWeights::load(src, prefix)`).
+(`HyperConnWeights::load(src, prefix)`). I pesi della mescolanza (`hc_norm`, `down`, `up`) sono la struct
+`MixWeights`; `HyperConnWeights` aggiunge `inject`. Il mixer finale del modello (`head.rs`) usa solo `MixWeights`.
 
 ```mermaid
 flowchart TD
@@ -206,6 +219,10 @@ flowchart TD
 ```mermaid
 flowchart LR
     main["main.rs<br/>CLI e output JSON"] --> model["model.rs<br/>forward: un layer alla volta"]
+    main --> head["head.rs<br/>mixer finale, lm_head a blocchi, top_k"]
+    head --> hc
+    head --> ops
+    head --> weights
     main --> weights
     model --> layer
     model --> hc

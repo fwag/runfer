@@ -74,6 +74,31 @@ impl Shard {
         self.read_part(name, Some(index))
     }
 
+    /// `count` consecutive rows of a 2-D tensor, starting at row `start`:
+    /// shape [count, cols]. Like `read_slice`, but for a range: the rows are
+    /// contiguous, so it is one read of count × cols elements. This is how the
+    /// 1 GB `lm_head` is consumed a chunk at a time instead of all at once.
+    pub fn read_rows(&mut self, name: &str, start: usize, count: usize) -> Result<Tensor> {
+        let entry = self.entry(name)?;
+        if entry.dtype == "I64" {
+            return Err(
+                format!("{name}: I64 tensors are read with read_i64, not as floats").into(),
+            );
+        }
+        let &[rows, cols] = entry.shape.as_slice() else {
+            return Err(format!("{name}: shape {:?} is not 2-D", entry.shape).into());
+        };
+        if start.checked_add(count).is_none_or(|end| end > rows) {
+            return Err(format!("{name}: rows {start}+{count} out of {rows}").into());
+        }
+        let row_bytes = cols * entry.item;
+        let bytes = self.read_bytes(name, &entry, start * row_bytes, count * row_bytes)?;
+        Ok(Tensor {
+            shape: vec![count, cols],
+            data: to_f32(&entry.dtype, &bytes),
+        })
+    }
+
     /// A whole I64 tensor. Float reads (`read`, `read_slice`) refuse I64 and
     /// this refuses every other dtype: the integers are never converted to f32,
     /// which would lose the exactness above 2^24.
@@ -163,18 +188,23 @@ impl Shard {
             (0, entry.size)
         };
         let bytes = self.read_bytes(name, &entry, offset, count)?;
-        let data = match entry.dtype.as_str() {
-            // BF16 is the upper 16 bits of an FP32: shifting left is enough.
-            "BF16" => bytes
-                .chunks_exact(2)
-                .map(|p| f32::from_bits(u32::from(u16::from_le_bytes([p[0], p[1]])) << 16))
-                .collect(),
-            _ => bytes
-                .chunks_exact(4)
-                .map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]]))
-                .collect(),
-        };
+        let data = to_f32(&entry.dtype, &bytes);
         Ok(Tensor { shape, data })
+    }
+}
+
+/// Converts the bytes of a BF16 or F32 tensor to FP32.
+fn to_f32(dtype: &str, bytes: &[u8]) -> Vec<f32> {
+    match dtype {
+        // BF16 is the upper 16 bits of an FP32: shifting left is enough.
+        "BF16" => bytes
+            .chunks_exact(2)
+            .map(|p| f32::from_bits(u32::from(u16::from_le_bytes([p[0], p[1]])) << 16))
+            .collect(),
+        _ => bytes
+            .chunks_exact(4)
+            .map(|p| f32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+            .collect(),
     }
 }
 
@@ -220,6 +250,16 @@ mod tests {
         assert_eq!(t.shape, [2]);
         assert_eq!(t.data, [5.0, 6.0]);
         assert!(shard.read_slice("a", 2).is_err());
+
+        // Rows 1..3 of "b" (BF16 [3, 2]) are [3, 4, 5, 6].
+        let t = shard.read_rows("b", 1, 2).unwrap();
+        assert_eq!(t.shape, [2, 2]);
+        assert_eq!(t.data, [3.0, 4.0, 5.0, 6.0]);
+        // All the rows, no rows, past the end, and a tensor that is not 2-D.
+        assert_eq!(shard.read_rows("b", 0, 3).unwrap().data.len(), 6);
+        assert_eq!(shard.read_rows("b", 3, 0).unwrap().data.len(), 0);
+        assert!(shard.read_rows("b", 2, 2).is_err());
+        assert!(shard.read_rows("a", 0, 1).is_err());
     }
 
     #[test]

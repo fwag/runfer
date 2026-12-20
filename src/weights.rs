@@ -162,6 +162,33 @@ impl WeightSource {
         Ok(t.data)
     }
 
+    /// Rows `start..start + count` of the 2-D tensor `name` with `cols` columns,
+    /// as a row-major [count × cols]. For tensors too big to hold in FP32, read
+    /// a chunk at a time (`lm_head`). Unlike `slice`, `start` is a row of the
+    /// real tensor: a partial extract (`rows:NAME` metadata) would silently
+    /// give the wrong rows, so it is refused.
+    pub fn rows(
+        &mut self,
+        name: &str,
+        start: usize,
+        count: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>> {
+        if let Self::Extracts(files) = self {
+            let key = format!("rows:{name}");
+            if files.iter().any(|f| f.metadata(&key).is_some()) {
+                return Err(
+                    format!("{name} is a partial extract: it cannot be read by rows").into(),
+                );
+            }
+        }
+        let t = self.shard_for(name)?.read_rows(name, start, count)?;
+        if t.shape[1] != cols {
+            return Err(format!("{name}: {} columns, expected {cols}", t.shape[1]).into());
+        }
+        Ok(t.data)
+    }
+
     /// The row of the embedding table for `token`.
     pub fn embedding(&mut self, token: usize, width: usize) -> Result<Vec<f32>> {
         self.slice(EMBED_TOKENS, token, &[width])

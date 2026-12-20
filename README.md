@@ -263,6 +263,34 @@ Risultato per "the sky is" (posizione 2): il token previsto è `' the'` (id 279,
 `' blue'`. Margine top1 - top2 (`' not'`, 15.26): 0.644. Seguono `' a'` (15.08), `' blue'` (id 6105, 14.89,
 p 0.041, quarto), `' falling'`, `' dark'`. Posizione 0: `'-dom'` (11.59); posizione 1: `'.'` (16.36, margine 0.274 su `','`).
 
+### La testa in Rust (tappa 9b): il modello gira per intero
+Con tutti i 40 layer preparati e i dati della testa, il programma esegue l'intero modello e stampa i logit
+del token successivo:
+```sh
+cargo run --release -- --layers=40 --head --tokens=1719,12515,369 > target/scratch/head.json
+# stderr: next token: 279
+jq '.[2] | {next_token, top_ids, top_logits}' target/scratch/head.json
+```
+`--head` è valido solo con `--layers=40`. L'uscita è un array JSON con un oggetto per posizione e le chiavi
+`hidden` [2048], `logits` [248320], `top_ids` [10], `top_logits` [10] (come i tensori di
+`data/golden_sky_head.safetensors`) e `next_token` (l'id con il logit più alto). Su stderr una riga
+`next token: ID` con la previsione dell'ultima posizione (in Rust non c'è il tokenizer: si stampa solo l'id;
+`tools/tokens.py` lo decodifica). Con "the sky is" il token successivo è **279 (`' the'`)**, come l'oracolo;
+`' blue'` (6105) è quarto. Tempo e memoria misurati: circa 17 s e 285 MB di picco per i 40 layer più la testa
+sui 3 token (il picco resta quello di un layer, la testa non lo supera).
+
+`lm_head` (970 MB in BF16) non si carica mai per intero in FP32 (sarebbero 2 GB): `Shard::read_rows` /
+`WeightSource::rows` leggono un intervallo di righe, `head::run_head` ne legge 16384 alla volta (128 MB in FP32) e
+applica ogni blocco ai vettori `hidden` di tutte le posizioni, così il file si legge una volta sola.
+Il mixer finale riusa `hyper_mix`: i pesi `hc_norm`/`down`/`up` sono ora la struct `MixWeights`, che
+`HyperConnWeights` contiene insieme a `inject` (il mixer non ha il ramo di iniezione).
+
+Accordo con l'oracolo (isolata: testa alimentata con il `layer_out` golden del layer 39; end to end: con il nostro
+`layer_out`): `hidden` errore massimo 1.1e-5 / 6.5e-5, norma relativa 2.1e-7 / 1.7e-6; `logits` errore massimo
+2.7e-5 / 3.1e-5, norma relativa 1.0e-6 / 2.4e-6 (logit fino a 16.4). I top-10 id coincidono esattamente alle tre posizioni.
+Il margine più piccolo tra due logit adiacenti del top-10 è 1.7e-2, cioè più di 500 volte l'errore misurato: il
+controllo esatto è robusto. In caso di parità esatta `top_k` tiene l'id minore (torch.topk non specifica l'ordine).
+
 ## Coefficienti della Gated DeltaNet
 Le chiavi `log_decay`, `decay` e `beta` hanno 32 valori ciascuna, uno per testa V. Da non confondere con il gate di `hyper_mix` (prima `first_gate`), che mescola i
 quattro stream. Formule del riferimento: `beta = sigmoid(in_proj_b · mixed)` e
@@ -272,7 +300,8 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 `cargo run --release | jq '.[0].decay[0]'` mostra il decadimento della testa 0 del token 7.
 
 ## Struttura del codice
-- `src/main.rs`: CLI (`Options`, con `--tokens` e `--layers`) e output JSON dell'ultimo layer eseguito; chiama `model::forward`.
+- `src/main.rs`: CLI (`Options`, con `--tokens`, `--layers` e `--head`) e output JSON dell'ultimo layer eseguito; chiama `model::forward`.
+- `src/head.rs`: la testa del modello: `HeadWeights` (il mixer finale), `final_mix`, `run_head` (mixer + `lm_head` a blocchi di righe, per tutte le posizioni), `chunked_logits`, `top_k`, `HeadOutputs`. Attivata da `--head` in `main.rs`.
 - `src/model.rs`: `forward(src, tokens, layers)`, l'esecuzione layer per layer. L'ordine è "layer-major": un layer elabora tutti i token, poi viene scartato e si carica il successivo, così in memoria ci sono i pesi di un solo layer alla volta (la VM ha 7 GB di RAM e i 40 layer in FP32 non ci stanno). Restituisce le uscite per layer e per token.
 - `src/config.rs`: costanti del modello condivise da più moduli (`WIDTH`, `STREAMS`, `RMS_NORM_EPS`, `LAYERS`, `FULL_ATTENTION_INTERVAL`, quelle della full attention: `ATTN_HEADS`, `KV_HEADS`, `ATTN_HEAD_DIM`, `ROPE_THETA`, `ROTARY_DIM`, `INDEXER_BUDGET`, e quelle del PLE: `NGRAM_SIZE`, `HEADS_PER_NGRAM`, `EOS_TOKEN`,
   `PLE_CONV_KERNEL`, `PLE_CONV_DILATION`, `SPLIT_NGRAM_PARTS`, `NGRAM_VOCAB_DIVISOR`, `PLE_LAYER`),
@@ -280,7 +309,7 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
 - `src/ple.rs`: blocco PLE: `PleWeights`, `ngram_rows` (hash), `shard_location` (riga globale -> shard e riga locale),
   `rows_per_shard`, `signed_sqrt` / `signed_sqrt_gate`, `dilated_conv_step`, lo stato `PleState` (due token precedenti e storia
   della convoluzione), `ple_step` e `PleOutputs`.
-- `src/hyper_connection.rs`: `HyperConnWeights` (con prefisso), `hyper_mix`, `injection_weights`,
+- `src/hyper_connection.rs`: `MixWeights` (norm, down, up: tutto ciò che serve a `hyper_mix`, usato anche dal mixer finale), `HyperConnWeights` (`MixWeights` più `inject`, con prefisso), `hyper_mix`, `injection_weights`,
   `reinject` e `initial_streams` (i quattro stream esistono solo per le hyper connection).
 - `src/linear_attention.rs`: blocco Gated DeltaNet: `LinearAttentionWeights` (che raggruppa `QkvWeights`, `GateWeights`, `OutputWeights`),
   `conv_step`, `normalized_heads`, `delta_gates`, `delta_rule_step`, `gated_rms_norm`, lo stato
@@ -295,9 +324,9 @@ Non passano dalla convoluzione. Per gli shard: `cargo run --release -- --tokens=
   (lineare o full) e MoE per un token; contiene i test contro l'oracolo (prompt "the sky is": tutti i layer preparati, isolati e end to end con un solo forward).
 - `src/test_util.rs`: helper condivisi dai test (solo `cfg(test)`).
 - `src/ops.rs`: `project`, `group_rms_norm` (RMSNorm per gruppi con `(1 + w)`, usata da `hyper_mix` e dal PLE), `sigmoid`, `silu`, `softmax`, `softplus`.
-- `src/weights.rs`: `WeightSource`, cioè estratti locali (più tutti i `*.safetensors` di `data/cache/` se esistono) o checkpoint con indice; `slice` legge
+- `src/weights.rs`: `WeightSource`, cioè estratti locali (più tutti i `*.safetensors` di `data/cache/` se esistono) o checkpoint con indice; `rows` legge un intervallo di righe di una matrice 2D (`lm_head`) senza passare da `slice`: rifiuta gli estratti parziali (`rows:NAME`); `slice` legge
   una fetta lungo la dimensione 0 per indice originale (riga di embedding, esperto, riga di una tabella n-gram); `tensor_i64` legge i buffer I64 del PLE.
-- `src/safetensors.rs`: lettore del formato; `read_i64` legge i tensori I64 senza passare per f32 (i float li rifiutano).
+- `src/safetensors.rs`: lettore del formato; `read_rows` legge un intervallo di righe di una matrice 2D (BF16/F32 -> f32); `read_i64` legge i tensori I64 senza passare per f32 (i float li rifiutano).
 - `docs/pipeline.md`: diagrammi Mermaid del flusso dei dati e dei moduli.
 - `docs/concetti.md`: le operazioni spiegate in modo semplice e il diagramma delle teste.
 

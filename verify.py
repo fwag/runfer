@@ -34,13 +34,13 @@ def read_safetensors(path):
         tensors[name] = array.reshape(meta["shape"])
     return tensors
 
-def run(tokens, layers=1):
+def run(tokens, layers=1, head=False):
     """Run the Rust program once on a sequence: a list with one object per
-    position of the last layer."""
-    out = subprocess.check_output(
-        ["cargo", "run", "--release", "--quiet", "--", f"--tokens={tokens}", f"--layers={layers}"],
-        cwd=root,
-    )
+    position of the last layer (or of the model head, with head=True)."""
+    command = ["cargo", "run", "--release", "--quiet", "--", f"--tokens={tokens}", f"--layers={layers}"]
+    if head:
+        command.append("--head")
+    out = subprocess.check_output(command, cwd=root)
     return json.loads(out)
 
 def report(label, actual, ref, tol=1e-4):
@@ -263,3 +263,25 @@ if deepest < 39:
     print(f"layers {deepest + 1}..39 not prepared: not checked")
 for message in skipped:
     print(message)
+
+# --- The model head: final mixer + lm_head, next token of "the sky is" ---------
+# Needs all 40 layers (the CLI runs them: ~20 s) and the head data of
+# tools/prepare_head.py. The golden hidden/logits come from the same oracle run.
+head_golden = root / "data/golden_sky_head.safetensors"
+head_cache = [root / f"data/cache/{n}.safetensors" for n in ("head", "lm_head")]
+if deepest < 39:
+    print("head skipped: layers 0..39 are not all prepared")
+elif not head_golden.exists() or not all(p.exists() for p in head_cache):
+    print("head skipped: the head data is missing (run tools/prepare_head.py)")
+else:
+    golden = read_safetensors(head_golden)
+    rust_head = run("1719,12515,369", layers=40, head=True)
+    assert len(rust_head) == 3
+    for i, position in enumerate(rust_head):
+        report(f"head hidden[{i}]", position["hidden"], golden["hidden"][i])
+        report(f"head logits[{i}]", position["logits"], golden["logits"][i])
+        report(f"head top_logits[{i}]", position["top_logits"], golden["top_logits"][i])
+        assert position["top_ids"] == golden["top_ids"][i].tolist(), (i, position["top_ids"])
+        assert position["next_token"] == golden["top_ids"][i][0]
+    print("head top 10 ids match the oracle at all 3 positions")
+    print("next token after 'the sky is':", rust_head[-1]["next_token"])

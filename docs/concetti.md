@@ -393,3 +393,18 @@ classica, in `src/full_attention.rs`. I pezzi nuovi:
   controllano che `indexer_selection` sia esattamente "ogni query vede 0..i".
   Il Rust rifiuta quindi le posizioni >= 2048 con un errore chiaro; il lavoro
   mancante è in `todo.md`.
+
+## I logit e il token successivo (tappa 9)
+Dopo il layer 39, il mixer finale riduce i quattro stream a un solo vettore `hidden` [2048]. Il `lm_head` è un prodotto
+matrice-vettore come tutti gli altri (vedi il primo paragrafo): ha una riga da 2048 per ognuno dei 248320 token del
+vocabolario e ogni riga dice quanto `hidden` "somiglia" a quel token. I 248320 numeri che ne escono sono i **logit**:
+punteggi grezzi, non probabilità. Per ottenere probabilità si applica la softmax (come nel router), ma per scegliere
+il token più probabile non serve: l'ordine dei logit è lo stesso delle probabilità, quindi basta l'**argmax**, cioè
+l'id con il logit più alto (decodifica "greedy"). Il `top_k` tiene i primi 10.
+
+Per "the sky is" il modello sceglie `' the'` (logit 15.90) e non `' blue'` (14.89, quarto). Non è un errore: questo
+è un modello post-addestrato e qui lo usiamo senza chat template, cioè come se il testo fosse l'inizio di un
+documento qualunque; una frase come "the sky is the limit" o "the sky is the color of..." è una continuazione
+perfettamente plausibile, e il modello distribuisce la probabilità su molte (p 0.114 per `' the'`, 0.041 per
+`' blue'`). Il controllo che conta non è che esca la parola "attesa", ma che il Rust dia gli stessi logit e la
+stessa classifica dell'oracolo transformers: lo fa, con errore sull'ordine di 1e-5 contro margini di 1e-2.
