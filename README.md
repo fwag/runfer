@@ -166,8 +166,7 @@ vera `torch.sigmoid` chiamata nel PLE, senza ricalcolo), `ple_out` [3, 8192], `p
 ([1, seq], int64, come `Qwen4MoeTextModel`).
 
 ### Preparare un layer (`tools/prepare_layer.py N`)
-Per un layer `linear_attention` N >= 1 (i layer a full attention, 3, 7, ..., 39, non sono ancora
-implementati e vengono rifiutati) basta un comando, a patto che i layer 1..N-1 siano già preparati
+Per un layer N >= 1 basta un comando, a patto che i layer 1..N-1 siano già preparati
 (altrimenti elenca i file mancanti):
 ```sh
 tools/.venv/bin/python -I tools/prepare_layer.py 2        # --cache DIR, --force, --golden-out PATTERN
@@ -183,9 +182,18 @@ Passi, ognuno saltato se il suo file esiste già (salvo `--force`):
 4. `data/golden_sky_layer{N}.safetensors` (versionato), da una seconda esecuzione dell'oracolo.
 
 Alla fine stampa dimensioni, ID degli esperti per token con il margine tra l'8° e il 9° e il tempo.
+
+Il layer 3 è il primo a full attention (nella config `indexed_attention`; poi 7, 11, ..., 39). L'**oracolo**
+lo supporta: esegue il vero `Qwen4MoeTextAttention` in modalità eager con `position_embeddings` e maschera
+costruiti come fa `Qwen4MoeTextModel.forward`. Il golden ha, oltre alle chiavi comuni, `q_proj_query`,
+`gate`, `query`/`key`/`value` (prima di RoPE), `query_rope`/`key_rope`, `attn_weights` [16, seq, seq],
+`core_attn_out`, `gated` (ingresso di `o_proj`) e `indexer_selection` (int64, indici KV con -1 per gli slot
+vuoti). L'oracolo verifica anche che l'indexer, sotto il budget di 2048 token, equivalga alla maschera
+causale, e che un RoPE scritto a mano coincida con quello della libreria. Il **Rust non lo implementa ancora**
+(stage 8b; l'indexer è in `todo.md`): `verify.py` stampa che il layer 3 è saltato.
 Layout della cache: `data/cache/layer{N}.safetensors`, `experts_layer{N}.safetensors` e, per il layer con PLE,
 `ngram_layer{N}.safetensors` (non versionata). I golden versionati sono `data/golden_layer0.safetensors`
-([7, 7]) e `data/golden_sky_layer0`, `golden_sky_layer1`, `golden_sky_layer2` (sequenza "the sky is").
+([7, 7]) e `data/golden_sky_layer0` … `golden_sky_layer3` (sequenza "the sky is").
 
 Opzioni dell'oracolo (`tools/reference.py`): `--layers N` esegue i layer 0..N-1 in sequenza (uno solo in memoria,
 ognuno sull'uscita del precedente); `--cache DIR` (default `data/cache`); `--golden-layers 0,1` sceglie quali golden scrivere

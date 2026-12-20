@@ -28,8 +28,11 @@ output streams, with a fresh recurrent state; one layer is in memory at a time.
 Their weights come from the cache directory (--cache, default data/cache, not
 versioned): layer{k}.safetensors and experts_layer{k}.safetensors, plus
 ngram_layer{k}.safetensors for a layer with a PLE block (layer 1). Build the
-cache with tools/prepare_layer.py. Full-attention layers are refused (not
-implemented yet).
+cache with tools/prepare_layer.py. Full-attention layers (config calls them
+"indexed_attention": 3, 7, ...) are supported too: they get the position embeddings of
+Qwen4MoeTextRotaryEmbedding and the mask of create_compression_mask, built as
+Qwen4MoeTextModel.forward does for a forward without cache or padding, and run the
+eager attention. See run_full_attention_checks for what is verified on top.
 The PLE n-gram hashing is the official Qwen4MoeTextNGramEmbedding.forward; only the
 table lookup is replaced by NGramRows, because the table has 160M rows (82 GB in FP32).
 `--print-ngram-specs` prints the extract.py specs for the rows the sequence needs.
@@ -60,6 +63,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from transformers.masking_utils import create_compression_mask
 from transformers.models.qwen4_moe import modeling_qwen4_moe as ref
 from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
 
@@ -270,6 +274,7 @@ def run_layer(config, layer_idx, layer, x, sequence, extracted, ids, report_path
     # by name in the module, so replacing that module attribute is enough.
     captured = {}
     original = ref.torch_chunk_gated_delta_rule
+    linear = layer.layer_type == "linear_attention"
 
     def spy(query, key, value, g, beta, **kwargs):
         captured.update(query=query, key=key, value=value, g=g, beta=beta)
@@ -279,10 +284,13 @@ def run_layer(config, layer_idx, layer, x, sequence, extracted, ids, report_path
 
     # Forward hooks and a pre-hook capture the values between the sub-modules.
     hooks = {}
-    layer.linear_attn.in_proj_z.register_forward_hook(
-        lambda module, args, output: hooks.update(z=output))
-    layer.linear_attn.register_forward_hook(
-        lambda module, args, output: hooks.update(attn_out=output))
+    if linear:
+        layer.linear_attn.in_proj_z.register_forward_hook(
+            lambda module, args, output: hooks.update(z=output))
+        layer.linear_attn.register_forward_hook(
+            lambda module, args, output: hooks.update(attn_out=output))
+    else:
+        attention_hooks(layer.self_attn, hooks)
     layer.attn_hyper_connection.register_forward_hook(
         lambda module, args, output: hooks.update(mixed=output[0], inject=output[2]))
     layer.mlp_hyper_connection.register_forward_pre_hook(
@@ -365,16 +373,28 @@ def run_layer(config, layer_idx, layer, x, sequence, extracted, ids, report_path
         ple._short_conv = lambda *a, **k: hooks.setdefault("ple_conv", real_conv(*a, **k))
 
     real_sigmoid = torch.sigmoid
-    ref.torch_chunk_gated_delta_rule = spy
+    if linear:
+        position_embeddings = attention_mask = None
+        ref.torch_chunk_gated_delta_rule = spy
+    else:
+        position_embeddings, attention_mask = full_attention_inputs(config, x[..., :config.hidden_size])
+        real_rope, real_eager = ref.apply_rotary_pos_emb, ref.eager_attention_forward
+        ref.apply_rotary_pos_emb = spy_rope(real_rope, hooks)
+        ref.eager_attention_forward = spy_eager(real_eager, hooks)
     try:
         with torch.no_grad():
-            layer(x, position_embeddings=None, attention_mask=None, conv_mask=None,
-                  cache=None, ple_input_ids=ids)
+            layer(x, position_embeddings=position_embeddings, attention_mask=attention_mask,
+                  conv_mask=None, cache=None, ple_input_ids=ids)
     finally:
-        ref.torch_chunk_gated_delta_rule = original  # restore even if an error occurs
+        # restore even if an error occurs
+        ref.torch_chunk_gated_delta_rule = original
+        if not linear:
+            ref.apply_rotary_pos_emb, ref.eager_attention_forward = real_rope, real_eager
         torch.sigmoid = real_sigmoid
-    assert captured, "the intercepted kernel was not called"
     mixed = hooks["mixed"]
+    if not linear:
+        return full_attention_golden(layer, sequence, hooks, position_embeddings, attention_mask), hooks
+    assert captured, "the intercepted kernel was not called"
 
     # The normalized heads are computed inside the kernel: use the reference's
     # own l2norm function and the same 1/sqrt(128) scale.
@@ -448,6 +468,131 @@ def run_layer(config, layer_idx, layer, x, sequence, extracted, ids, report_path
     return golden, hooks
 
 
+def full_attention_inputs(config, inputs_embeds):
+    """position_embeddings and mask exactly as Qwen4MoeTextModel.forward builds them
+    for a forward without cache and padding."""
+    batch, seq = inputs_embeds.shape[:2]
+    position_ids = torch.arange(seq).view(1, 1, -1).expand(4, batch, -1)[1:]   # [3, 1, seq] T, H, W
+    rotary = ref.Qwen4MoeTextRotaryEmbedding(config)
+    position_embeddings = rotary(inputs_embeds, position_ids)                  # cos, sin [1, seq, 64]
+    mask = create_compression_mask(config=config, inputs_embeds=inputs_embeds,
+                                   attention_mask=None, cache=None)            # cumulative counts [1, seq+1]
+    return position_embeddings, mask
+
+
+def attention_hooks(attn, hooks):
+    """Hooks on Qwen4MoeTextAttention and its children (all but RoPE and eager attention)."""
+    def q_proj(module, args, output):
+        query, gate = torch.chunk(output.view(*output.shape[:-1], -1, 2 * attn.head_dim), 2, dim=-1)
+        hooks.update(q_proj_query=query, gate=gate.reshape(*output.shape[:-1], -1))
+    attn.q_proj.register_forward_hook(q_proj)
+    attn.q_norm.register_forward_hook(lambda m, a, output: hooks.update(query=output))
+    attn.k_norm.register_forward_hook(lambda m, a, output: hooks.update(key=output))
+    attn.v_proj.register_forward_hook(
+        lambda m, a, output: hooks.update(value=output.view(*output.shape[:-1], -1, attn.head_dim)))
+    attn.o_proj.register_forward_pre_hook(lambda m, args: hooks.update(gated=args[0]))
+    attn.indexer.register_forward_hook(lambda m, a, kw, output: hooks.update(indexer_selection=output),
+                                       with_kwargs=True)
+    attn.register_forward_hook(lambda m, a, output: hooks.update(attn_out=output[0]))
+
+
+def spy_rope(real, hooks):
+    """Records the output of the attention's own RoPE call (q and k given); the
+    indexer calls the same function with other shapes."""
+    def spy(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
+        out = real(q, k, cos, sin, unsqueeze_dim)
+        if k is not None and "query_rope" not in hooks:
+            hooks.update(query_rope=out[0].transpose(1, 2), key_rope=out[1].transpose(1, 2))
+        return out
+    return spy
+
+
+def spy_eager(real, hooks):
+    def spy(module, query, key, value, attention_mask, scaling, **kwargs):
+        out, weights = real(module, query, key, value, attention_mask, scaling, **kwargs)
+        hooks.update(core_attn_out=out, attn_weights=weights, attn_mask=attention_mask)
+        return out, weights
+    return spy
+
+
+def full_attention_golden(layer, sequence, hooks, position_embeddings, compression_mask):
+    """Golden tensors of a full-attention layer, plus the oracle's own checks."""
+    seq = len(sequence)
+    selection = hooks["indexer_selection"][0]                  # [seq, budget + 3], -1 = unused slot
+    run_full_attention_checks(layer, hooks, position_embeddings, selection)
+    golden = {
+        "mixed": hooks["mixed"][0],                            # [seq, 2048]
+        "q_proj_query": hooks["q_proj_query"][0],              # [seq, 16, 256] first half of each head, before q_norm
+        "gate": hooks["gate"][0],                              # [seq, 4096] second halves; sigmoid(gate) multiplies the output
+        "query": hooks["query"][0],                            # [seq, 16, 256] after q_norm, before RoPE
+        "key": hooks["key"][0],                                # [seq, 2, 256] after k_norm, before RoPE
+        "value": hooks["value"][0],                            # [seq, 2, 256]
+        "query_rope": hooks["query_rope"][0],                  # [seq, 16, 256] after RoPE
+        "key_rope": hooks["key_rope"][0],                      # [seq, 2, 256]
+        "attn_weights": hooks["attn_weights"][0],              # [16, seq, seq] softmax probabilities
+        "core_attn_out": hooks["core_attn_out"][0].flatten(-2),  # [seq, 4096] before the sigmoid gate
+        "gated": hooks["gated"][0],                            # [seq, 4096] input of o_proj
+        "attn_out": hooks["attn_out"][0],                      # [seq, 2048] o_proj output
+        "inject": hooks["inject"][0],
+        "streams": hooks["streams"][0],
+        "moe_input": hooks["moe_input"][0],
+        "moe_inject": hooks["moe_inject"][0],
+        "router_logits": hooks["router_logits"],
+        "expert_weights": hooks["expert_weights"],
+        # float32 like the other IDs (see run_layer)
+        "expert_ids": hooks["expert_ids"],
+        "expert_out": hooks["expert_out"],
+        "shared_expert_out": hooks["shared_expert_out"],
+        "shared_gate": hooks["shared_gate"],
+        "moe_out": hooks["moe_out"][0],
+        "layer_out": hooks["layer_out"][0],
+    }
+    golden = {k: v.float().contiguous() for k, v in golden.items()}
+    # Positions into the KV sequence, -1 for unused slots: an index list, so int64 like
+    # ngram_rows (not float32 like expert_ids, which are tiny and only read by Rust as floats).
+    golden["indexer_selection"] = selection.to(torch.int64).contiguous()   # [seq, budget + ratio - 1]
+    assert golden["query_rope"].shape == (seq, 16, 256) and golden["attn_weights"].shape == (16, seq, seq)
+    return golden
+
+
+def hand_rope(x, positions, base=1e7, rotary_dim=64):
+    """Plain RoPE written by hand, in float64: x [seq, heads, 256]. Pairs (j, j+32) of
+    the first 64 dims rotate by pos * base^(-2j/64); the other dims are untouched."""
+    half = rotary_dim // 2
+    x = x.double()
+    theta = positions.double()[:, None] * base ** (-2.0 * torch.arange(half).double() / rotary_dim)
+    cos, sin = theta.cos()[:, None, :], theta.sin()[:, None, :]            # [seq, 1, 32]
+    a, b = x[..., :half], x[..., half:rotary_dim]
+    return torch.cat([a * cos - b * sin, b * cos + a * sin, x[..., rotary_dim:]], dim=-1)
+
+
+def run_full_attention_checks(layer, hooks, position_embeddings, selection):
+    seq = selection.shape[0]
+    # 1. The indexer keeps everything: every query i sees exactly the keys 0..i.
+    for i in range(seq):
+        seen = sorted(set(selection[i].tolist()) - {-1})
+        assert seen == list(range(i + 1)), (i, seen)
+        assert (selection[i] >= 0).sum().item() == i + 1, "duplicate selections"
+    # The mask the attention really used has the same support as the causal one.
+    used = hooks["attn_mask"][0, 0] == 0
+    assert torch.equal(used, torch.ones(seq, seq, dtype=torch.bool).tril())
+    print(f"indexer selection == causal mask: query i sees exactly keys 0..i ({seq} positions, "
+          f"budget {layer.self_attn.indexer.token_budget})")
+    # 2. Hand-written RoPE against the library output.
+    positions = torch.arange(seq)
+    diffs = []
+    for name, before in (("query_rope", "query"), ("key_rope", "key")):
+        mine = hand_rope(hooks[before][0], positions)
+        diffs.append((mine - hooks[name][0].double()).abs().max().item())
+    print(f"hand-written RoPE vs library: max abs diff query {diffs[0]:.2e} key {diffs[1]:.2e}")
+    assert max(diffs) < 1e-5, diffs
+    # 3. The sigmoid gate multiplies the attention output before o_proj.
+    expected = hooks["core_attn_out"][0].flatten(-2) * torch.sigmoid(hooks["gate"][0])
+    assert torch.allclose(expected, hooks["gated"][0], rtol=1e-6, atol=1e-6)
+    cos, sin = position_embeddings
+    assert cos.shape == (1, seq, 64), cos.shape
+
+
 def router_margins(hooks):
     """Per token (p8, p9): how robust is the top-8 choice? Margin = p8 - p9."""
     ranked = hooks["router_logits"].softmax(-1).sort(descending=True, dim=-1).values
@@ -511,6 +656,7 @@ def main():
         cache = Path.cwd() / cache
     torch.manual_seed(0)  # weights not loaded stay random but reproducible
     config = load_config()
+    config._attn_implementation = "eager"   # plain matmul/softmax attention
     if args.print_ngram_specs:
         for k in [k for k in range(args.layers) if k + 1 in config.ple_layer_ids]:
             rows_per_shard, _, specs = ngram_specs(config, sequence, k, cache)
@@ -520,11 +666,6 @@ def main():
     if not 1 <= args.layers <= config.num_hidden_layers:
         raise SystemExit(f"--layers must be in 1..{config.num_hidden_layers}")
     last = args.layers - 1
-    for k in range(args.layers):
-        if config.layer_types[k] != "linear_attention":
-            # transformers calls the (full-attention) layers 3, 7, ... "indexed_attention"
-            raise SystemExit(f"layer {k} is not linear attention (type {config.layer_types[k]}, "
-                             "full attention in the checkpoint): not implemented yet in the oracle")
     golden_layers = [last] if args.golden_layers is None else args.golden_layers
     assert all(0 <= k <= last for k in golden_layers), f"--golden-layers must be within 0..{last}"
     out_pattern = args.out or ("data/golden_layer{k}.safetensors" if sequence == [7, 7]

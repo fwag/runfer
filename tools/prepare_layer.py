@@ -1,4 +1,4 @@
-"""Prepare the data of one linear-attention layer N >= 1: cache extracts and golden file.
+"""Prepare the data of one layer N >= 1 (linear or full attention): cache extracts and golden file.
 
 Usage:
     tools/.venv/bin/python -I tools/prepare_layer.py N [--cache DIR] [--force]
@@ -6,6 +6,8 @@ Usage:
 Steps (each is skipped when its output exists, unless --force):
   a. CACHE/layer{N}.safetensors: every tensor of the layer except the routed
      experts and the n-gram tables (the names come from the checkpoint index);
+     for a full-attention layer (3, 7, ...) this includes the self_attn.indexer.*
+     tensors, which the oracle needs;
   b. CACHE/ngram_layer{N}.safetensors: the n-gram rows of the sequence (PLE layers only);
   c. CACHE/experts_layer{N}.safetensors: the experts chosen by the router of layer N,
      learned by running the oracle on layers 0..N (tools/reference.py --report-experts);
@@ -42,8 +44,6 @@ def size_mb(path):
 def check_previous_layers(n, cache, config):
     missing = []
     for k in range(1, n):
-        if config.layer_types[k] != "linear_attention":
-            sys.exit(f"layer {k} (before {n}) is full attention: not implemented yet")
         names = [f"layer{k}", f"experts_layer{k}"] + ([f"ngram_layer{k}"] if k + 1 in config.ple_layer_ids else [])
         missing += [str(cache / f"{name}.safetensors") for name in names
                     if not (cache / f"{name}.safetensors").exists()]
@@ -77,8 +77,6 @@ def main():
     config = reference.load_config()
     if n < 1 or n >= config.num_hidden_layers:
         sys.exit(f"layer must be in 1..{config.num_hidden_layers - 1} (layer 0 is in data/)")
-    if config.layer_types[n] != "linear_attention":
-        sys.exit(f"layer {n} is full attention: not implemented yet")
     check_previous_layers(n, cache, config)
     cache.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()

@@ -186,6 +186,7 @@ compare_with_oracle("sky", rust_sky, root / "data/golden_sky_layer0.safetensors"
 print("Rust matches the transformers oracle at all 3 positions of 'the sky is'")
 
 # --- Layers k >= 1, only those with their golden file AND cache extracts ------
+# (full-attention layers are skipped: Rust does not implement them yet)
 # Layer k runs on OUR output of layers 0..k-1 (--layers=k+1), so errors
 # accumulate; the tolerance is the same as above. Layers with a PLE block
 # also need ngram_layer{k} (the golden file has ngram_rows then).
@@ -194,6 +195,9 @@ for k in range(1, 40):
     golden_path = root / f"data/golden_sky_layer{k}.safetensors"
     if not golden_path.exists():
         break
+    if "indexer_selection" in read_safetensors(golden_path):
+        skipped.append(f"layer {k}: full attention not implemented in Rust yet, skipped")
+        continue
     needed = [f"layer{k}", f"experts_layer{k}"]
     if "ngram_rows" in read_safetensors(golden_path):
         needed.append(f"ngram_layer{k}")
